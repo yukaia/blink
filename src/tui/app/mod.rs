@@ -3580,6 +3580,35 @@ mod tests {
         );
     }
 
+    /// Navigating with a filter on left the old folder's rows in the
+    /// filter's copy, and the selection with them: Ctrl-D before the new
+    /// listing arrived downloaded the old folder's names from the new one.
+    #[tokio::test]
+    async fn navigating_away_forgets_the_filtered_rows_and_the_selection() {
+        let mut a = app();
+        a.transport = Some(Arc::new(Mutex::new(
+            Box::new(crate::transport::mock::MockTransport::new()) as Box<dyn Transport>,
+        )));
+        a.remote.path = "/srv".into();
+        a.remote.set_entries(vec![
+            PaneEntry::new("sub".into(), true, 0),
+            PaneEntry::new("subtitles.srt".into(), false, 1),
+        ]);
+        a.remote.set_filter("sub".into());
+        a.remote.cursor = 1;
+        a.remote.toggle_selected();
+
+        a.refresh_remote_pane("/srv/sub".to_string());
+
+        assert!(
+            a.remote.selection().is_empty(),
+            "{:?}",
+            a.remote.selection()
+        );
+        assert!(a.remote.all_rows().is_empty());
+        assert_eq!(a.remote.filter, None);
+    }
+
     // -- a session's local folder ----------------------------------------------
 
     #[test]
@@ -3824,7 +3853,7 @@ mod tests {
     fn help_that_fits_does_not_scroll() {
         let mut a = app_on_main(1);
         a.dispatch_key(press(KeyCode::Char('?')));
-        super::tests_support::draw_sized(&a, 120, 50);
+        super::tests_support::draw_sized(&a, 120, 60);
         a.dispatch_key(press(KeyCode::Down));
         a.dispatch_key(press(KeyCode::End));
         assert_eq!(a.help_scroll, 0);

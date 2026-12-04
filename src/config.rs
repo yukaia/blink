@@ -482,7 +482,7 @@ pub(crate) fn validate_theme_name(name: &str) -> Result<()> {
 
 /// A yes/no setting. The error names the setting and what was written:
 /// "boolean value must be…" alone didn't say which of them was wrong.
-fn parse_bool(key: &str, s: &str) -> Result<bool> {
+pub(crate) fn parse_bool(key: &str, s: &str) -> Result<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),

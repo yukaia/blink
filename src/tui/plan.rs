@@ -234,10 +234,7 @@ pub async fn walk_remote(
         // Counting visits plus the queued stack matches the budget
         // `walk_local` gets implicitly from its per-directory Mkdir.
         if out.len() + dirs_visited + stack.len() > MAX_QUEUED_JOBS {
-            return Err(BlinkError::transport(format!(
-                "recursive walk exceeded {MAX_QUEUED_JOBS} entries — \
-                 narrow the source or run separate transfers",
-            )));
+            return Err(walk_too_large());
         }
 
         // In a download directory other users can write to (`/tmp`, a
@@ -341,10 +338,28 @@ pub async fn walk_remote(
     })
 }
 
+/// The error a walk ends with when the tree is over its budget.
+fn walk_too_large() -> BlinkError {
+    BlinkError::transport(format!(
+        "recursive walk exceeded {MAX_QUEUED_JOBS} entries — \
+         narrow the source or run separate transfers",
+    ))
+}
+
 /// Walk a local subtree rooted at `local_root` and produce a flat plan of
 /// remote mkdirs + file uploads with destinations rooted at `remote_root`.
 /// Mirror image of [`walk_remote`].
 pub async fn walk_local(local_root: &Path, remote_root: &str) -> Result<WalkResult> {
+    walk_local_within(local_root, remote_root, MAX_QUEUED_JOBS).await
+}
+
+/// [`walk_local`] with the budget given, so a test can reach it without
+/// making [`MAX_QUEUED_JOBS`] files.
+async fn walk_local_within(
+    local_root: &Path,
+    remote_root: &str,
+    budget: usize,
+) -> Result<WalkResult> {
     let mut out: Vec<PlannedJob> = Vec::new();
     let mut symlinks_skipped: usize = 0;
     let mut unencodable_skipped: usize = 0;
@@ -355,12 +370,11 @@ pub async fn walk_local(local_root: &Path, remote_root: &str) -> Result<WalkResu
         vec![(local_root.to_path_buf(), remote_root.to_string())];
 
     while let Some((local_dir, remote_dir)) = stack.pop() {
-        // Same cap as `walk_remote`: bail before the plan becomes unbounded.
-        if out.len() > MAX_QUEUED_JOBS {
-            return Err(BlinkError::transport(format!(
-                "recursive walk exceeded {MAX_QUEUED_JOBS} entries — \
-                 narrow the source or run separate transfers",
-            )));
+        // Same budget as `walk_remote`: jobs planned plus folders still to
+        // visit. Checked again for every entry below, so one huge folder
+        // can't run the plan past it before the next folder is reached.
+        if out.len() + stack.len() > budget {
+            return Err(walk_too_large());
         }
 
         // Mkdir the destination ahead of any files inside.
@@ -428,6 +442,9 @@ pub async fn walk_local(local_root: &Path, remote_root: &str) -> Result<WalkResu
                     local_path: local_child,
                     remote_path: remote_child,
                 });
+            }
+            if out.len() + stack.len() + subdirs.len() > budget {
+                return Err(walk_too_large());
             }
             // Other types (sockets, FIFOs, block/char devices) are skipped
             // silently — they have no meaningful upload payload.
@@ -823,6 +840,20 @@ mod tests {
         }
         walk_handle.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The budget was checked once per folder, so a single folder holding
+    /// more files than it allows planned every one of them.
+    #[tokio::test]
+    async fn walk_local_stops_inside_a_folder_too_large_for_the_budget() {
+        let home = crate::paths::test_home();
+        for i in 0..10 {
+            std::fs::write(home.path().join(format!("f{i}")), b"").unwrap();
+        }
+        let err = walk_local_within(home.path(), "/up", 5).await.unwrap_err();
+        assert!(err.to_string().contains("exceeded"), "{err}");
+        let ok = walk_local_within(home.path(), "/up", 11).await.unwrap();
+        assert_eq!(ok.plan.len(), 11, "a mkdir and ten uploads");
     }
 
     #[tokio::test]

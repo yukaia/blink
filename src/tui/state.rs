@@ -172,6 +172,22 @@ impl PaneState {
             .sum()
     }
 
+    /// Drop every row, the filter with the full rows it kept, and the
+    /// selection: the pane has moved to a directory not yet listed.
+    ///
+    /// Clearing only the shown rows left the old directory in the filter's
+    /// copy and the selection. A Ctrl-D before the new listing arrived then
+    /// downloaded the old directory's selected names from the new one, and
+    /// after a failed listing, refining the filter showed the old rows
+    /// under the new path, where Enter or delete addressed the wrong file.
+    pub fn forget_rows(&mut self) {
+        self.entries.clear();
+        self.all_entries = None;
+        self.filter = None;
+        self.selected.clear();
+        self.cursor = 0;
+    }
+
     /// Drop every selection.
     pub fn clear_selection(&mut self) {
         self.selected.clear();

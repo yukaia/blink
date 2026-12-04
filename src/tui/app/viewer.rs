@@ -215,7 +215,7 @@ impl App {
     /// What to write for the image viewer now, drawn into `area`, if
     /// anything.
     ///
-    /// Rendering an image — decode, a Lanczos3 scale of up to 4096×4096, and
+    /// Rendering an image — decode, a scale down to the panel's size, and
     /// encoding for the graphics protocol — ran right here, on the UI thread,
     /// on open and again on every resize, freezing the whole TUI (transfer
     /// events included) for as long as it took. Now a finished render for

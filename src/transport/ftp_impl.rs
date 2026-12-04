@@ -342,9 +342,10 @@ pub(crate) async fn log_in<T: TokioTlsStream + Send>(
 /// transfer manager hostage.
 ///
 /// Data-transfer loops (the read/write loops inside `ftp_download` and
-/// `ftp_upload`) are *not* wrapped — those have natural progress
-/// signals (bytes per second on the live transfer strip) and a stalled
-/// data channel shows up as 0 MB/s. The user can cancel via `c`.
+/// `ftp_upload`) aren't held to it as a whole — a large file takes as long
+/// as it takes — but each read and write is, as an idle deadline: see
+/// [`data_io`]. A data channel that goes quiet fails after this long with
+/// nothing moving.
 pub(crate) const FTP_OP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// [`FTP_OP_TIMEOUT`], except where a test has shortened it for its own
@@ -660,6 +661,11 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
         mtime: reported_mtime,
     };
 
+    // Before the partial is looked at, as on SFTP: resolving it reads the
+    // sidecar and may remove both, which through a planted symlink above
+    // the destination would reach wherever it points.
+    super::refuse_foreign_symlinks_above(local_path).await?;
+
     // Resume only a partial identifiable as this file — see
     // `transport::decide_resume`. The previous guard here compared lengths
     // and was written `total > 0 && offset > total`, so a server that
@@ -685,7 +691,6 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
 
     // Only now, with the transfer open: made first, a download that then
     // failed (no such file, refused) left an empty folder behind.
-    super::refuse_foreign_symlinks_above(local_path).await?;
     if let Some(parent) = local_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -875,20 +880,40 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
                 },
             }
         }
-        // The listing can't say what is there (it lists nothing by that
-        // name, or couldn't be read), so there is nothing known to move.
-        // Delete what may be in the way, as before: DELE fails on a
-        // folder, and on nothing.
+        // The listing can't say what is there: it lists nothing by that
+        // name, or couldn't be read (a write-only upload folder). Nothing
+        // is deleted on a guess. Whatever is there is moved aside, as a
+        // known file is; if nothing could be moved, the rename is retried
+        // once as it stands and its error says what is in the way.
         _ => {
-            match timed_ftp("dele", remote_path, stream.rm(remote_path)).await {
-                Ok(()) => {}
-                // Nothing there, or nothing this login may delete (a
-                // write-only upload folder): either way the retried rename
-                // below says what really stands in the way.
-                Err(BlinkError::NotFound(_) | BlinkError::Permission(_)) => {}
-                Err(e) => return Err(e),
+            let aside = super::remote_aside_path(remote_path);
+            if ftp_rename(stream, remote_path, &aside).await.is_err() {
+                return ftp_rename(stream, &part, remote_path).await;
             }
-            ftp_rename(stream, &part, remote_path).await
+            if let Err(failed) = ftp_rename(stream, &part, remote_path).await {
+                return match ftp_rename(stream, &aside, remote_path).await {
+                    Ok(()) => Err(failed),
+                    Err(_) => Err(BlinkError::transport(format!(
+                        "{failed}; what was at {remote_path} is now at {aside}"
+                    ))),
+                };
+            }
+            // What was moved aside may be a folder the listing couldn't
+            // show, which DELE refuses. It is not this upload's to replace:
+            // undo both renames and leave everything as it was.
+            if timed_ftp("dele", &aside, stream.rm(&aside)).await.is_ok() {
+                return Ok(());
+            }
+            let undone = ftp_rename(stream, remote_path, &part).await.is_ok()
+                && ftp_rename(stream, &aside, remote_path).await.is_ok();
+            Err(if undone {
+                refused
+            } else {
+                BlinkError::transport(format!(
+                    "{refused}; what was at {remote_path} could not be removed \
+                     and is now at {aside}"
+                ))
+            })
         }
     }
 }
@@ -2065,10 +2090,9 @@ mod integration {
         );
     }
 
-    /// A 550 on DELE now reads as a permission problem, not "no such
-    /// file", when the server says so. Making room for a refused rename
-    /// still goes on to retry it, so the error is the rename's, as before:
-    /// a write-only upload folder can refuse deletes and still take files.
+    /// With the listing unreadable, a refused rename still goes on to move
+    /// the old file aside and retry, so the error is the rename's: a
+    /// write-only upload folder can refuse deletes and still take files.
     #[tokio::test]
     async fn a_refused_delete_still_lets_the_rename_say_whats_wrong() {
         let faults = Faults {
@@ -2115,6 +2139,82 @@ mod integration {
         assert!(
             !files.keys().any(|k| k.contains(".blink-old")),
             "nothing is moved aside: {:?}",
+            files.keys()
+        );
+    }
+
+    /// With the destination's listing unreadable there is no telling what
+    /// is in the way. The fallback used to DELE the destination on that
+    /// guess, and when the retried rename failed too the old file was gone.
+    #[tokio::test]
+    async fn an_unlistable_destination_keeps_the_old_file_when_the_rename_fails() {
+        let faults = Faults {
+            refuse_part_rnto: true,
+            deny_list: true,
+            ..Faults::default()
+        };
+        let (result, files) = upload_over_existing("unlistable-keep", faults).await;
+
+        assert!(result.is_err());
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"old"[..]));
+        assert!(
+            !files.keys().any(|k| k.ends_with(".blink-old")),
+            "the old file is put back: {:?}",
+            files.keys()
+        );
+    }
+
+    /// The same, with a rename that works once the name is free: the old
+    /// file is replaced and nothing is left behind.
+    #[tokio::test]
+    async fn an_unlistable_destination_is_still_replaced() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            deny_list: true,
+            ..Faults::default()
+        };
+        let (result, files) = upload_over_existing("unlistable-replace", faults).await;
+
+        result.expect("upload should succeed");
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        assert_eq!(files.len(), 1, "nothing else is left: {:?}", files.keys());
+    }
+
+    /// A folder the unreadable listing hid is moved aside like a file, but
+    /// DELE can't remove it: both renames are undone, and the folder is
+    /// back where it was with everything in it.
+    #[tokio::test]
+    async fn an_unlistable_folder_in_the_way_is_put_back() {
+        let local = std::env::temp_dir().join("blink-ftp-upload-onto-hidden-folder.bin");
+        std::fs::write(&local, b"new").unwrap();
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut files = store.lock().await;
+            files.insert("/up.bin/".to_string(), Vec::new());
+            files.insert("/up.bin/inner.txt".to_string(), b"mine".to_vec());
+        }
+        let faults = Faults {
+            deny_list: true,
+            ..Faults::default()
+        };
+        let (port, _c, _log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        let result = transport.upload(&local, "/up.bin", None).await;
+        let _ = std::fs::remove_file(&local);
+
+        assert!(result.is_err());
+        let files = store.lock().await;
+        assert!(files.contains_key("/up.bin/"), "{:?}", files.keys());
+        assert_eq!(
+            files.get("/up.bin/inner.txt").map(Vec::as_slice),
+            Some(&b"mine"[..])
+        );
+        assert!(
+            !files.keys().any(|k| k.contains(".blink-old")),
+            "nothing is left aside: {:?}",
             files.keys()
         );
     }

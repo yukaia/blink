@@ -210,9 +210,9 @@ impl App {
         if path_changed {
             // Navigation: the old directory's rows don't belong to the new
             // path, and acting on one would address the wrong file. Drop them
-            // and start at the top.
-            self.remote.entries.clear();
-            self.remote.cursor = 0;
+            // and start at the top — with the filter's copy of them and the
+            // selection, which `selection()` and the filter still read.
+            self.remote.forget_rows();
         }
         // An in-place refresh deliberately keeps the current rows until the
         // new listing arrives. Clearing first blanked the pane for however

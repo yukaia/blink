@@ -1590,9 +1590,13 @@ impl Transport for SftpTransport {
             // name, one from an older blink, or one whose file has since
             // been replaced) is discarded here so the create below starts
             // from a clean state.
+            // A folder above the destination that another user replaced
+            // with a symlink is refused before the partial is looked at:
+            // resolving it reads the sidecar and may remove both, and
+            // through such a link that would reach wherever it points.
+            super::refuse_foreign_symlinks_above(local_path).await?;
             let offset = super::resume_offset(local_path, remote_path, stamp, &origin).await?;
 
-            super::refuse_foreign_symlinks_above(local_path).await?;
             if let Some(parent) = local_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }

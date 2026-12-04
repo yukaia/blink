@@ -518,21 +518,32 @@ const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
 /// memory. The open doesn't block, so a FIFO planted there can't hang the
 /// download waiting for a writer; it is then refused as not a file.
 async fn read_sidecar(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut opts = tokio::fs::OpenOptions::new();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_sidecar_blocking(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// [`read_sidecar`] for code that isn't async: the checkpoint discard,
+/// which reads the sidecars of a batch's partials to tell whose they are.
+/// It read them with a plain `std::fs::read`, through a symlink and with no
+/// size cap.
+pub(crate) fn read_sidecar_blocking(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let f = opts.open(path).await?;
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
     // Checked on the open file, so what is read is what was checked.
-    if !ours(&f.metadata().await?) {
+    if !ours(&f.metadata()?) {
         return Err(std::io::Error::other("not a sidecar blink wrote"));
     }
     let mut raw = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(
-        &mut tokio::io::AsyncReadExt::take(f, MAX_SIDECAR_BYTES + 1),
-        &mut raw,
-    )
-    .await?;
+    f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_SIDECAR_BYTES {
         return Err(std::io::Error::other("sidecar too large"));
     }
@@ -1049,8 +1060,8 @@ pub async fn open(
 /// Join a remote base path and a name, normalising the slash.
 ///
 /// `name` must be a single path component: a filename from a directory
-/// listing, or one the user typed. Anything else, a name containing `/`,
-/// `.`, `..` or the empty name, is refused. A server could otherwise list
+/// listing, or one the user typed. Anything else — a name containing `/`,
+/// one that is `.` or `..`, or the empty name — is refused. A server could otherwise list
 /// `sub/file`, or `/etc/x` (once stripped to `etc/x`), and a delete or
 /// rename of the entry shown would act on another path.
 ///
