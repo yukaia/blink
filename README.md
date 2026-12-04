@@ -826,8 +826,9 @@ terminal. The following properties are enforced in the current codebase.
 - **SSH keepalive at 30 s × 3.** An authenticated session with a dead TCP
   underneath tears down in ~90 s instead of waiting on the OS keepalive
   (which can run into minutes).
-- **FTPS** — explicit TLS only (RFC 4217), verified against the Mozilla CA
-  bundle via rustls (pure Rust, no system OpenSSL).
+- **FTPS** — explicit TLS only (RFC 4217), verified via rustls (pure Rust,
+  no system OpenSSL) against the embedded Mozilla CA bundle plus the
+  system's trust store.
 - **Plain FTP is unencrypted, and says so.** `USER` / `PASS` and every byte
   of every transfer cross the network in the clear, and an observer on the
   path can read or alter them. There is no protocol-level fix for this —
@@ -885,21 +886,27 @@ rendered. Two classes of character are replaced with spaces:
 - **Control characters** (U+0000–U+001F and U+007F–U+009F) — covers ESC and
   every ANSI sequence starter.
 - **Bidirectional, zero-width and other invisible characters**: the soft
-  hyphen (U+00AD), U+061C, the Hangul fillers (U+115F–U+1160, U+3164,
-  U+FFA0), U+180E, U+200B–U+200C, U+200E–U+200F, U+202A–U+202E, the word
-  joiner and invisible operators (U+2060–U+2064), U+2066–U+2069, the
-  deprecated formatting characters (U+206A–U+206F), U+FEFF, the
-  interlinear annotation characters (U+FFF9–U+FFFB), the musical
-  formatting characters (U+1D173–U+1D17A) and the tag characters
-  (U+E0000–U+E007F). None of these are control characters, so an
+  hyphen (U+00AD), the combining grapheme joiner (U+034F), U+061C, the
+  Hangul fillers (U+115F–U+1160, U+3164, U+FFA0), the Khmer inherent vowels
+  that draw as nothing (U+17B4–U+17B5), U+180E, U+200B–U+200C,
+  U+200E–U+200F, the line and paragraph separators (U+2028–U+2029),
+  U+202A–U+202E, the word joiner and invisible operators (U+2060–U+2064),
+  U+2066–U+2069, the deprecated formatting characters (U+206A–U+206F),
+  the blank Braille pattern (U+2800), U+FEFF, the interlinear annotation
+  characters (U+FFF9–U+FFFB), the shorthand format controls
+  (U+1BCA0–U+1BCA3), the musical formatting characters (U+1D173–U+1D17A)
+  and the tag characters (U+E0000–U+E007F). None of these are control characters, so an
   `is_control()` check alone misses them. A RIGHT-TO-LEFT OVERRIDE lets a
   server name a file that *renders* as `report.png` while the bytes end in
   `.exe`; invisible characters let two different names render identically.
   Replacing rather than deleting is deliberate — it makes the difference
   visible instead of collapsing two distinct names onto one rendering.
-  U+200D ZERO WIDTH JOINER and the variation selectors are intentionally
-  kept: they can't spoof an extension, and stripping them would break
-  emoji sequences in legitimate filenames.
+  U+200D ZERO WIDTH JOINER is intentionally kept: it can't spoof an
+  extension, and stripping it would break emoji sequences in legitimate
+  filenames. Variation selectors (U+FE00–U+FE0F, U+E0100–U+E01EF) are kept
+  only where they do their job — after a visible non-ASCII character, in a
+  keycap such as `1️⃣`, or (for U+E0100 and up) after a CJK ideograph — and
+  replaced anywhere else, where they draw as nothing.
 
 Applied to:
 
@@ -922,9 +929,11 @@ Applied to:
   an alternate data stream), trailing dots and spaces (Windows strips
   them, aliasing two names to one file), and reserved device names (`NUL`,
   `COM1`, …).
-- **Remote path injection** — `join_remote()` strips leading `/` from
-  server-supplied names and rejects any `..` component, preventing a server
-  from escaping the working directory via path construction.
+- **Remote path injection** — `join_remote()` takes a server-supplied name
+  only as a single path component: a name that contains `/`, is `.` or
+  `..`, or is empty is refused (the entry is skipped), never stripped or
+  rewritten, so a server can't escape the working directory, or point an
+  action at another path, through the names it lists.
 - **Recursive walks skip symlinks.** A server-side symlink
   named `passwd` pointing at `/etc/passwd` won't get fetched into the
   user's destination tree, and an A→B→A symlink cycle can't loop the
@@ -1144,6 +1153,15 @@ and do not affect blink's MIT license except where noted.
 | [icy_sixel](https://github.com/mkrueger/icy_sixel) | Mike Krüger | Sixel image encoding |
 | [parking_lot](https://github.com/Amanieu/parking_lot) | Amanieu d'Antras | Faster synchronisation primitives |
 | [libc](https://github.com/rust-lang/libc) | The Rust Project Developers | `O_NOFOLLOW` for opening partial downloads and their sidecars (Unix only) |
+| [hmac](https://github.com/RustCrypto/MACs) | RustCrypto contributors | HMAC-SHA1, to match hashed host names in known_hosts |
+| [sha1](https://github.com/RustCrypto/hashes) | RustCrypto contributors | SHA-1 for those hashed host names |
+| [unicode-width](https://github.com/unicode-rs/unicode-width) | unicode-rs contributors | Display width of names and text, for truncating and padding them in the panes |
+
+### (MIT OR Apache-2.0) AND Unicode-3.0
+
+| Crate | Author(s) | Use in blink |
+| ----- | --------- | ------------ |
+| [unicode-normalization](https://github.com/unicode-rs/unicode-normalization) | unicode-rs contributors | Folding composed and decomposed spellings of a name, as macOS's file system does, when telling whether two downloads write one file |
 
 ### Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 

@@ -909,8 +909,9 @@ impl App {
                 // Failed jobs are left as `in_progress` in the checkpoint
                 // file (the `Started` write already flipped them from
                 // `pending`). On resume they will be re-queued, which is
-                // safe: partial downloads are overwritten, mkdir is
-                // idempotent.
+                // safe: a partial download resumes only where its sidecar
+                // proves it is this file's and starts over otherwise, and
+                // mkdir is idempotent.
                 //
                 // Force-flush here so the most recent batch of Done marks
                 // hits disk: the user is likely to react to the failure by
@@ -987,10 +988,6 @@ fn lands_under(remote_path: &str, dir: &str) -> bool {
 }
 
 impl App {
-    /// Tell the user when a listing of the shown directory could not read
-    /// some of its entries, instead of leaving the pane short — or empty —
-    /// with no reason. Said once per change: a directory is re-listed on
-    /// every refresh, and an upload batch refreshes it repeatedly.
     /// [`Self::report_unreadable_entries`] for the local pane, with its own
     /// memory of what was said: entries `read_dir` or `metadata` couldn't
     /// read, on a flaky network mount say, or removed mid-listing.
@@ -1011,6 +1008,10 @@ impl App {
         );
     }
 
+    /// Tell the user when a listing of the shown directory could not read
+    /// some of its entries, instead of leaving the pane short — or empty —
+    /// with no reason. Said once per change: a directory is re-listed on
+    /// every refresh, and an upload batch refreshes it repeatedly.
     fn report_unreadable_entries(&mut self, path: &str, readable: usize, unreadable: usize) {
         if unreadable == 0 {
             self.unreadable_warned = None;

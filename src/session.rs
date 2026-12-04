@@ -11,15 +11,22 @@
 //! local_dir = /home/me/dl/prod
 //!
 //! [auth]
-//! method = key                ; password | key | agent
-//! key_path = ~/.ssh/id_ed25519
+//! ; password | key | agent
+//! method = key
+//! ; must be absolute: `~` is not expanded here
+//! key_path = /home/me/.ssh/id_ed25519
 //!
 //! [transfer]
-//! parallel_downloads = 4      ; overrides global setting
+//! ; overrides the global setting
+//! parallel_downloads = 4
 //!
 //! [appearance]
-//! theme = tokyo-night         ; overrides global setting
+//! ; overrides the global setting
+//! theme = tokyo-night
 //! ```
+//!
+//! Comments go on lines of their own: a `;` after a value is read as part
+//! of the value.
 //!
 //! Passwords are NEVER persisted; they are prompted at connect time and held
 //! only in memory.
@@ -435,6 +442,11 @@ impl Session {
         // `\r\n` and `\0` in values, so a file can carry them, and one that
         // loaded with them could never be saved again.
         validate_network_field("name", &name)?;
+        // As `validate` refuses it: a session with no name loaded, showed
+        // as a blank row, and could never be saved again.
+        if name.trim().is_empty() {
+            return Err(BlinkError::config("session.name must not be empty"));
+        }
         let protocol: Protocol = s
             .get("protocol")
             .ok_or_else(|| BlinkError::config("missing session.protocol"))?
@@ -481,7 +493,14 @@ impl Session {
         };
 
         let auth = match ini.section(Some("auth")) {
-            Some(a) => match a.get("method").unwrap_or("password").trim() {
+            // Any case, as `protocol` is read.
+            Some(a) => match a
+                .get("method")
+                .unwrap_or("password")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "password" => AuthMethod::Password,
                 "key" => {
                     let key_path = a.get("key_path").ok_or_else(|| {
@@ -539,14 +558,14 @@ impl Session {
         };
 
         let tls_section = ini.section(Some("tls"));
+        // A value that is neither yes nor no is refused, as `config.ini`'s
+        // are: read as `false`, a typo silently turned chain validation
+        // back on, and the connect then failed on a certificate error that
+        // didn't say why.
         let accept_invalid_certs = tls_section
             .and_then(|s| s.get("accept_invalid_certs"))
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
+            .map(|v| config::parse_bool("tls.accept_invalid_certs", v))
+            .transpose()?
             .unwrap_or(false);
         let cert_sha256 = tls_section
             .and_then(|s| s.get("cert_sha256"))
@@ -591,7 +610,8 @@ impl Session {
         Ok(Self::list_all_detailed()?.sessions)
     }
 
-    /// Like [`Self::list_all`], but also reports the files that were skipped.
+    /// List all saved sessions, sorted by name, with the files that were
+    /// skipped because they failed to load.
     ///
     /// A skipped file is invisible to the user — the session simply isn't in
     /// the selector — and the `tracing::warn` this used to emit goes nowhere
@@ -1691,6 +1711,41 @@ mod tests {
     }
 
     const MINIMAL: &str = "[session]\nname = t\nprotocol = sftp\nhost = h\nusername = u\n";
+
+    /// `validate` refuses a blank name, so one that loaded could never be
+    /// saved again.
+    #[test]
+    fn a_blank_name_is_refused_on_load() {
+        let err = load_written(
+            "blank-name",
+            "[session]\nname =   \nprotocol = sftp\nhost = h\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("session.name"), "{err}");
+    }
+
+    /// `protocol` was read in any case and `auth.method` only in lowercase.
+    #[test]
+    fn the_auth_method_is_read_in_any_case() {
+        let s = load_written("auth-case", &format!("{MINIMAL}\n[auth]\nmethod = Agent\n")).unwrap();
+        assert_eq!(s.auth, AuthMethod::Agent);
+    }
+
+    /// An unrecognised value read as `false`, turning certificate checks
+    /// back on without a word.
+    #[test]
+    fn accept_invalid_certs_must_be_yes_or_no() {
+        let load = |v: &str| {
+            load_written(
+                "aic",
+                &format!("{MINIMAL}\n[tls]\naccept_invalid_certs = {v}\n"),
+            )
+        };
+        assert!(load("yes").unwrap().accept_invalid_certs);
+        assert!(!load("off").unwrap().accept_invalid_certs);
+        let err = load("ture").unwrap_err();
+        assert!(err.to_string().contains("accept_invalid_certs"), "{err}");
+    }
 
     #[test]
     fn load_clamps_zero_parallel_downloads_to_one() {

@@ -66,6 +66,13 @@ pub fn map_sftp(op: &str, path: &str, err: SftpError) -> BlinkError {
 ///   connection, usually a network blip, which a transfer gets a retry
 ///   for. Classed as a plain error, a blip mid-transfer failed the job.
 /// - `550 FileUnavailable` → see [`classify_550`].
+/// - `450` → [`BlinkError::NotFound`] when the server's text says the file
+///   is missing, [`BlinkError::Transport`] otherwise. Some servers (ProFTPD
+///   among them) answer `LIST` of a missing folder with `450 … No such file
+///   or directory`; as a plain error that failed an upload's overwrite
+///   check for every folder the upload was about to create. `450` also
+///   means "busy, try later", which is not "missing", hence the wording.
+/// - `533` (denied for policy reasons) → [`BlinkError::Permission`].
 /// - `530 NotLoggedIn` → [`BlinkError::AuthFailed`].
 /// - Everything else → [`BlinkError::Transport`].
 ///
@@ -81,6 +88,12 @@ pub fn map_ftp(op: &str, path: &str, err: FtpError) -> BlinkError {
             | FtpStatus::CannotOpenDataConnection
             | FtpStatus::TransferAborted => BlinkError::disconnected(detail),
             FtpStatus::FileUnavailable => classify_550(&r.body, detail),
+            FtpStatus::RequestFileActionIgnored if says_missing(&r.body) => {
+                BlinkError::not_found(detail)
+            }
+            // suppaftp has no name for 533 and reads it as `Unknown`; the
+            // reply body still starts with the code.
+            FtpStatus::Unknown if r.body.starts_with(b"533") => BlinkError::permission(detail),
             FtpStatus::NotLoggedIn => BlinkError::auth(detail),
             _ => BlinkError::transport(detail),
         },
@@ -102,27 +115,35 @@ pub fn map_ftp(op: &str, path: &str, err: FtpError) -> BlinkError {
 /// `Can't access /x: No such file or directory`.
 fn classify_550(body: &[u8], detail: String) -> BlinkError {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
-    let missing = has(&[
+    let denied = [
+        "denied",
+        "permission",
+        "not permitted",
+        "not allowed",
+        "access",
+    ]
+    .iter()
+    .any(|w| text.contains(w));
+    if denied && !says_missing(body) {
+        BlinkError::permission(detail)
+    } else {
+        BlinkError::not_found(detail)
+    }
+}
+
+/// Whether a reply's text says the file or folder doesn't exist.
+fn says_missing(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
         "no such",
         "not found",
         "cannot find",
         "can't find",
         "not exist",
         "n't exist",
-    ]);
-    let denied = has(&[
-        "denied",
-        "permission",
-        "not permitted",
-        "not allowed",
-        "access",
-    ]);
-    if denied && !missing {
-        BlinkError::permission(detail)
-    } else {
-        BlinkError::not_found(detail)
-    }
+    ]
+    .iter()
+    .any(|w| text.contains(w))
 }
 
 #[cfg(test)]
@@ -258,6 +279,41 @@ mod tests {
     }
 
     // -- audit fixes ---------------------------------------------------------
+
+    fn ftp_reply(status: FtpStatus, body: &str) -> BlinkError {
+        map_ftp(
+            "list",
+            "/x",
+            FtpError::UnexpectedResponse(Response {
+                status,
+                body: body.as_bytes().to_vec(),
+            }),
+        )
+    }
+
+    /// ProFTPD answers LIST of a missing folder with 450. As a plain error,
+    /// an upload into a folder it was about to create failed its overwrite
+    /// check. A 450 that doesn't say "missing" (busy) stays an error.
+    #[test]
+    fn a_450_that_says_missing_is_not_found() {
+        let missing = ftp_reply(
+            FtpStatus::RequestFileActionIgnored,
+            "450 /x: No such file or directory",
+        );
+        assert!(matches!(missing, BlinkError::NotFound(_)), "{missing:?}");
+        let busy = ftp_reply(FtpStatus::RequestFileActionIgnored, "450 File busy");
+        assert!(matches!(busy, BlinkError::Transport(_)), "{busy:?}");
+    }
+
+    /// 533 is a refusal, as `error.rs` says it is.
+    #[test]
+    fn a_533_is_permission() {
+        let e = ftp_reply(
+            suppaftp::Status::from(533),
+            "533 Action denied for policy reasons",
+        );
+        assert!(matches!(e, BlinkError::Permission(_)), "{e:?}");
+    }
 
     fn ftp_550(body: &str) -> BlinkError {
         map_ftp(

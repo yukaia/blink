@@ -295,6 +295,42 @@ the git history for those.
 
 ### Fixed
 
+- **An FTP upload no longer deletes the file it replaces on a guess.**
+  When the server wouldn't rename over the destination and its listing
+  couldn't say what was there (a write-only upload folder, an unreadable
+  listing), blink deleted the destination and retried; if that rename
+  failed too, the old file was gone. Whatever is there is now moved aside
+  and put back, as a file the listing shows always was, and a folder the
+  listing hid is left where it was.
+- **Uploading a new folder over FTP works on servers that answer `450`.**
+  Some servers (ProFTPD among them) answer a listing of a missing folder
+  with `450 No such file or directory`. The overwrite check took that as a
+  failure, so a folder tree could not be uploaded to them at all. A `450`
+  that says the file is missing now reads as "not there"; `533` reads as
+  permission denied, as the error docs always said it did.
+- **Opening a folder with a filter on forgets the old folder's rows.**
+  The filter's copy of them, and the selection, outlived the navigation:
+  Ctrl-D before the new listing arrived downloaded the old folder's
+  selected names from the new one, and after a failed listing, refining
+  the filter showed the old rows under the new path, where Enter or delete
+  addressed the wrong file.
+- **A download checks for a planted symlink before touching its
+  partial.** Resolving the partial reads its sidecar and may remove both,
+  which ran before the check for a folder above it that another user had
+  replaced with a symlink.
+- **A recursive upload stops at its size budget inside a folder too.** It
+  was checked once per folder, so one folder with more files than the
+  100,000-entry budget planned them all.
+- **Discarding a checkpoint reads partials' sidecars safely.** They were
+  read through a symlink and with no size cap; now as a download reads
+  them.
+- **Session files: a blank `name` is refused on load**, as saving already
+  refused it (the session couldn't be saved again); **`auth.method` is
+  read in any case**, as `protocol` is; and **`accept_invalid_certs` must
+  be a yes/no value**, as `config.ini`'s settings must, instead of reading
+  anything unrecognised as `false`.
+- **The help overlay lists `shift+tab`, `q` / `esc` in the viewer, and
+  `t` and `q` in the session list.**
 - **Closing the viewer stops a remote file still loading.** The fetch went
   on to the end, holding the connection every remote action waits on: Esc
   on a slow 25 MB image left browsing, refresh, rename and delete stuck

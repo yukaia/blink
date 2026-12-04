@@ -325,10 +325,10 @@ impl TransferManager {
     /// call sites. The dispatcher's gate is `active >= parallelism()`, so a
     /// zero means `0 >= 0` on every loop iteration: nothing is ever
     /// dispatched and every job sits Pending forever with no error and no
-    /// log line. That value is reachable from a hand-edited session file,
-    /// which parses the field without a range check — and any future caller
-    /// could reintroduce it. Clamping at the single constructor makes the
-    /// livelock unrepresentable instead of relying on each caller to check.
+    /// log line. The session and config loaders clamp the setting too, but
+    /// any future caller could reintroduce it. Clamping at the single
+    /// constructor makes the livelock unrepresentable instead of relying on
+    /// each caller to check.
     pub fn new(parallelism: u8) -> (Self, mpsc::UnboundedReceiver<TransferEvent>) {
         Self::with_cap(parallelism, MAX_QUEUED_JOBS)
     }
@@ -389,13 +389,14 @@ impl TransferManager {
         self.wake.notified().await;
     }
 
-    /// Snapshot of every job the manager has ever tracked, terminal states
-    /// included.
+    /// Snapshot of every job the manager still holds, terminal states
+    /// included: all queued and running jobs, and finished ones up to
+    /// [`RETAINED_JOBS`].
     ///
-    /// Clones the full history, which grows for the lifetime of the session.
-    /// Render paths must NOT use this — see [`Self::active_jobs`], which is
-    /// bounded by the concurrency limit. Currently only the dispatcher tests
-    /// need the whole list (to assert every job reached a terminal state).
+    /// Clones all of them, up to [`MAX_QUEUED_JOBS`] queued jobs and more.
+    /// Render paths must NOT use this — see [`Self::listed_jobs`], which
+    /// clones only the rows drawn. Currently only the dispatcher tests need
+    /// the whole list (to assert every job reached a terminal state).
     #[allow(dead_code)]
     pub fn snapshot(&self) -> Vec<TransferJob> {
         self.inner.lock().jobs.iter().cloned().collect()
@@ -551,7 +552,7 @@ impl TransferManager {
         self.inner.lock().in_flight.contains(key)
     }
 
-    /// Mark a job's state. Used by the dispatcher (once it lands).
+    /// Mark a job's state. Used by the dispatcher when a job ends.
     ///
     /// An id the manager doesn't hold is ignored: there is no job to change
     /// or report.

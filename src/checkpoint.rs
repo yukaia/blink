@@ -82,8 +82,10 @@
 //!
 //! The whole plan is written before any job starts. After that, a job is
 //! marked `in_progress` when it starts and `done` when it completes, and
-//! those marks reach disk debounced, at most every 250 ms: a batch of 100k
-//! jobs would otherwise cost an fsync per transition. A crash can lose the
+//! those marks reach disk debounced: at most every 250 ms, and less often
+//! as the file grows, since the gap is stretched to a multiple of what the
+//! last write took (see `flush_interval`). A batch of 100k jobs would
+//! otherwise cost an fsync per transition. A crash can lose the
 //! latest marks, which only means those jobs run again on resume. What it
 //! can never do is record a job as `done` that had not finished.
 //!
@@ -1214,7 +1216,9 @@ fn remove_orphan_parts(cp: &Checkpoint) -> DiscardOutcome {
 /// read can't say either way, and is left alone.
 fn partial_is_this_jobs(local_path: &Path, remote_path: &str, origin: Option<&str>) -> bool {
     let meta_path = crate::transport::part_meta_path(local_path);
-    let raw = match std::fs::read(&meta_path) {
+    // Not followed through a link, nor read past a sidecar's size: see
+    // `transport::read_sidecar_blocking`.
+    let raw = match crate::transport::read_sidecar_blocking(&meta_path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => return false,
@@ -3468,6 +3472,43 @@ mod audit2_tests {
             let part = crate::transport::part_path(&dir.join(name));
             assert_eq!(!part.exists(), removed, "{name}");
         }
+    }
+
+    /// A sidecar that is a symlink was read through it. Now it can't be
+    /// read, so it can't say the partial is this job's, and the partial is
+    /// left alone; the file the link points at isn't read at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_sidecar_leaves_its_partial_alone() {
+        let home = paths::test_home();
+        let dir = home.path().join("dl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("linked");
+        let target = home.path().join("elsewhere.json");
+        std::fs::write(
+            &target,
+            serde_json::to_vec(&crate::transport::PartMeta {
+                remote_path: "/r/linked".into(),
+                size: None,
+                mtime: None,
+                origin: Some(TEST_ORIGIN.into()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(crate::transport::part_path(&local), b"part").unwrap();
+        std::os::unix::fs::symlink(&target, crate::transport::part_meta_path(&local)).unwrap();
+        let cp = Checkpoint::new(
+            "s",
+            TEST_ORIGIN,
+            CheckpointKind::Download,
+            vec![down(&local, "/r/linked", JobStatus::InProgress)],
+        );
+
+        let outcome = remove_orphan_parts(&cp);
+
+        assert_eq!(outcome.parts_removed, 0);
+        assert!(crate::transport::part_path(&local).exists());
     }
 
     #[test]
