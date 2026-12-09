@@ -307,6 +307,12 @@ mod pinning {
 
     impl PinningVerifier {
         pub fn new(expected_pin: Option<String>, captured_pin: Arc<Mutex<Option<String>>>) -> Self {
+            // rustls 0.23.48 deprecates the ring provider for lacking
+            // post-quantum key exchange. Only its signature algorithms are
+            // taken here, which that doesn't touch, and ring over aws-lc-rs
+            // is deliberate (see the russh entry in Cargo.toml). The list
+            // itself isn't public, so the provider is the only way to it.
+            #[allow(deprecated)]
             let sig_algs = crypto::ring::default_provider().signature_verification_algorithms;
             Self {
                 expected_pin,
