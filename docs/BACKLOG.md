@@ -10,13 +10,14 @@ spec in `docs/superpowers/specs/` instead.
 
 Watch `russh` rather than `ssh-key` directly: it pins it with an exact `=`
 requirement, so it moves when russh moves. blink is on a pre-release
-(`ssh-key 0.7.0-rc.12`).
+(`ssh-key 0.7.0-rc.13`).
 
 `rsa` is done: russh 0.65.2 relaxed its pin to `rsa 0.10`, the lockfile is on
 `rsa 0.10.0`, and the RUSTSEC-2023-0071 ignore and README caveat are gone.
 
-Last checked 2026-11-17: russh 0.65.2, the latest and what blink is on, pins
-`ssh-key =0.7.0-rc.12`; no `ssh-key 0.7.0` release yet.
+Last checked 2026-12-09: russh 0.66.1, the latest and what blink is on, pins
+`ssh-key =0.7.0-rc.13`. `ssh-key 0.7.0` is out, but no russh release uses it
+yet.
 
 ## russh can't load an encrypted legacy-PEM ECDSA key
 
