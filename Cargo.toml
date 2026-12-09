@@ -31,13 +31,31 @@ futures = "0.3"
 # `aws-lc-sys`, which assembles its Windows objects with NASM and so breaks
 # `--target x86_64-pc-windows-gnu` on any machine without it. `ring` is also
 # already in the graph for TLS via suppaftp, so this leaves one crypto backend
-# compiled instead of two. `flate2` and `rsa` are the rest of russh's defaults,
-# kept as they were. See aws_lc_stays_out_of_the_dependency_graph in ftps.rs.
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
-russh-sftp = "3.0"
+# compiled instead of two. The rest are exactly russh's defaults, which since
+# 0.66 gate each cipher, key exchange and key type behind its own feature:
+# dropping one here silently drops that algorithm from negotiation. Keep this
+# list in step with russh's `default` minus `aws-lc-rs` on every bump.
+# See aws_lc_stays_out_of_the_dependency_graph in ftps.rs.
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0"
 
 # FTP / FTPS
-suppaftp = { version = "12.1.1", features = ["tokio", "rustls-ring", "tokio-rustls-ring"] }
+suppaftp = { version = "13.1", features = ["tokio", "rustls-ring", "tokio-rustls-ring"] }
 webpki-roots = "1.0"
 # The system's trust store, alongside webpki-roots, so a certificate from a CA
 # installed on the machine (a company's internal one) verifies as it does in
@@ -89,6 +107,9 @@ zeroize = "1"
 # `transfer::destination_key`.
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The type suppaftp's MDTM returns; see `ftp_impl`. The version and features
+# suppaftp already uses, so nothing new is compiled.
+jiff = { version = "1", default-features = false, features = ["std"] }
 bytes = "1"
 parking_lot = "0.12"
 
