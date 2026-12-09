@@ -655,7 +655,9 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
     let total = reported_size.unwrap_or(0);
     let reported_mtime = optional_reply("mdtm", remote_path, stream.mdtm(remote_path))
         .await?
-        .and_then(|t| u64::try_from(t.and_utc().timestamp()).ok());
+        // MDTM is UTC by RFC 3659, and suppaftp hands it back zoneless.
+        .and_then(|t| jiff::tz::TimeZone::UTC.to_timestamp(t).ok())
+        .and_then(|t| u64::try_from(t.as_second()).ok());
     let stamp = super::RemoteStamp {
         size: reported_size,
         mtime: reported_mtime,

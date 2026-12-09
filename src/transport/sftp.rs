@@ -46,7 +46,7 @@ use russh::keys::ssh_key;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, StatusCode};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 
@@ -1181,7 +1181,7 @@ fn reply_within_request(reply_len: usize, requested: u32, label: &str) -> Result
 /// for is refused — see [`reply_within_request`].
 async fn read_full(
     raw: &RawSftpSession,
-    handle: &str,
+    handle: &SftpHandle,
     label: &str,
     offset: u64,
     len: u32,
@@ -1230,7 +1230,7 @@ fn chunk_offsets(start: u64, end: u64, chunk: usize) -> impl Iterator<Item = (u6
 #[allow(clippy::too_many_arguments)]
 async fn pipelined_download(
     raw: &Arc<RawSftpSession>,
-    handle: &str,
+    handle: &SftpHandle,
     label: &str,
     start: u64,
     size: Option<u64>,
@@ -1246,7 +1246,7 @@ async fn pipelined_download(
         let mut stream = futures::stream::iter(chunk_offsets(start, end, chunk))
             .map(|(off, len)| {
                 let raw = Arc::clone(raw);
-                let handle = handle.to_string();
+                let handle = handle.clone();
                 let label = label.to_string();
                 async move {
                     let data = read_full(&raw, &handle, &label, off, len).await?;
@@ -1431,7 +1431,7 @@ async fn finalize_remote_rename_unbounded(
 #[allow(clippy::too_many_arguments)]
 async fn pipelined_upload(
     raw: &Arc<RawSftpSession>,
-    handle: &str,
+    handle: &SftpHandle,
     label: &str,
     local: &mut tokio::fs::File,
     chunk: usize,
@@ -1457,7 +1457,7 @@ async fn pipelined_upload(
             let off = offset;
             offset += n as u64;
             let raw = Arc::clone(raw);
-            let handle = handle.to_string();
+            let handle = handle.clone();
             let label = label.to_string();
             inflight.push(async move {
                 raw.write(handle, off, buf)
@@ -1484,7 +1484,12 @@ async fn pipelined_upload(
 /// FTP's upload checks `SIZE`. A server that acknowledged a write it then
 /// dropped would otherwise have its short file renamed into place as
 /// complete. A server that can't say how big the file is can't be checked.
-async fn check_stored(raw: &RawSftpSession, handle: &str, label: &str, sent: u64) -> Result<()> {
+async fn check_stored(
+    raw: &RawSftpSession,
+    handle: &SftpHandle,
+    label: &str,
+    sent: u64,
+) -> Result<()> {
     let stored = within_idle("fstat", label, async {
         raw.fstat(handle)
             .await
@@ -1950,7 +1955,7 @@ mod key_passphrase_tests {
         ] {
             let key = load(key, passphrase).unwrap();
             let rsa = key.key_data().rsa().expect("an RSA key");
-            let bits = rsa.public().n().as_positive_bytes().unwrap().len() * 8;
+            let bits = rsa.public().key_size();
             assert!(bits >= 2048, "{name} is {bits}-bit");
         }
     }
@@ -2188,7 +2193,7 @@ mod integration {
     use russh::server::{Auth, ChannelOpenHandle, Msg, Session as ServerSession};
     use russh::{Channel, ChannelId};
     use russh_sftp::protocol::{
-        Attrs, Data, FileAttributes, Handle as SftpHandle, OpenFlags, Status, StatusCode, Version,
+        Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode, Version,
     };
     use tokio::sync::Mutex;
 
@@ -2196,6 +2201,12 @@ mod integration {
     use crate::session::{AuthMethod, Protocol, Session};
     use crate::transport::Transport;
     use crate::tui::event::AppEvent;
+
+    /// The store key a handle names. The harness hands out paths (and
+    /// `dir:`-prefixed paths) as handles, so the bytes are always UTF-8.
+    fn store_key(handle: &SftpHandle) -> String {
+        String::from_utf8(handle.as_bytes().to_vec()).expect("harness handles are UTF-8")
+    }
 
     /// Path -> file contents, shared by every SFTP channel on the connection.
     type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
@@ -2526,7 +2537,7 @@ mod integration {
             filename: String,
             pflags: OpenFlags,
             _attrs: FileAttributes,
-        ) -> Result<SftpHandle, Self::Error> {
+        ) -> Result<Handle, Self::Error> {
             let mut store = self.store.lock().await;
             let link = store
                 .get(&link_key(&filename))
@@ -2548,13 +2559,14 @@ mod integration {
                 return Err(StatusCode::NoSuchFile);
             }
             store.insert(open_handle_key(&filename), Vec::new());
-            Ok(SftpHandle {
+            Ok(Handle {
                 id,
-                handle: filename,
+                handle: filename.into(),
             })
         }
 
-        async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+            let handle = store_key(&handle);
             self.store.lock().await.remove(&open_handle_key(&handle));
             Ok(ok_status(id))
         }
@@ -2562,10 +2574,11 @@ mod integration {
         async fn read(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<Data, Self::Error> {
+            let handle = store_key(&handle);
             io_delay(&self.store).await;
             let store = self.store.lock().await;
             let content = store.get(&handle).ok_or(StatusCode::NoSuchFile)?;
@@ -2585,10 +2598,11 @@ mod integration {
         async fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> Result<Status, Self::Error> {
+            let handle = store_key(&handle);
             io_delay(&self.store).await;
             let mut store = self.store.lock().await;
             if offset > 0 && store.contains_key(DROP_LATER_WRITES_KEY) {
@@ -2604,7 +2618,8 @@ mod integration {
             Ok(ok_status(id))
         }
 
-        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+            let handle = store_key(&handle);
             let store = self.store.lock().await;
             let size = store.get(&handle).map(|c| c.len() as u64).unwrap_or(0);
             // A directory is stored under a key ending in `/`, but the client
@@ -2639,7 +2654,7 @@ mod integration {
             Ok(ok_status(id))
         }
 
-        async fn opendir(&mut self, id: u32, path: String) -> Result<SftpHandle, Self::Error> {
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
             let key = format!("{}/", path.trim_end_matches('/'));
             if !self.store.lock().await.contains_key(&key) {
                 return Err(StatusCode::NoSuchFile);
@@ -2648,14 +2663,18 @@ mod integration {
             // file handle of the same path, which `fstat` would size.
             let handle = format!("dir:{key}");
             self.listings.remove(&handle);
-            Ok(SftpHandle { id, handle })
+            Ok(Handle {
+                id,
+                handle: handle.into(),
+            })
         }
 
         async fn readdir(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let handle = store_key(&handle);
             if !self.listings.contains_key(&handle) {
                 let Some(dir) = handle.strip_prefix("dir:") else {
                     return Err(StatusCode::Failure);
@@ -2727,7 +2746,7 @@ mod integration {
                     return Err(StatusCode::NoSuchFile);
                 }
             }
-            self.fstat(id, path).await
+            self.fstat(id, path.into()).await
         }
 
         async fn rename(
