@@ -1147,7 +1147,6 @@ and do not affect blink's MIT license except where noted.
 | [thiserror](https://github.com/dtolnay/thiserror) | David Tolnay | Error derive macro |
 | [image](https://github.com/image-rs/image) | image-rs contributors | Image decoding (PNG, JPEG, GIF, WebP) |
 | [base64](https://github.com/marshallpierce/rust-base64) | Marshall Pierce et al. | Base64 encoding for image preview |
-| [chrono](https://github.com/chronotope/chrono) | chronotope contributors | Date / time formatting |
 | [sha2](https://github.com/RustCrypto/hashes) | RustCrypto contributors | SHA-256 for FTPS cert pins, partial-file names and session file names |
 | [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) | RustCrypto contributors | Wipe in-memory passwords on drop |
 | [icy_sixel](https://github.com/mkrueger/icy_sixel) | Mike Krüger | Sixel image encoding |
@@ -1193,3 +1192,9 @@ and do not affect blink's MIT license except where noted.
 | Crate | Author(s) | Use in blink |
 | ----- | --------- | ------------ |
 | [ring](https://github.com/briansmith/ring) | Brian Smith et al. | Crypto backend for both SSH and TLS |
+
+### Unlicense OR MIT
+
+| Crate | Author(s) | Use in blink |
+| ----- | --------- | ------------ |
+| [jiff](https://github.com/BurntSushi/jiff) | Andrew Gallant | Timestamps: remote modification times, FTP MDTM and the log pane's clock |

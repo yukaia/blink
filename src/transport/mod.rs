@@ -752,7 +752,7 @@ pub struct RemoteEntry {
     /// Populated by SFTP/SCP; `None` for FTP (protocol doesn't report it in LIST).
     /// Not yet rendered in the file pane — reserved for a future column.
     #[allow(dead_code)]
-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified: Option<jiff::Timestamp>,
     /// POSIX mode bits; `None` for FTP. Reserved for a future permissions column.
     #[allow(dead_code)]
     pub mode: Option<u32>,
@@ -777,7 +777,7 @@ impl RemoteEntry {
         raw_name: String,
         kind: EntryKind,
         size: u64,
-        modified: Option<chrono::DateTime<chrono::Utc>>,
+        modified: Option<jiff::Timestamp>,
         mode: Option<u32>,
     ) -> Self {
         let display_name = crate::error::sanitize(raw_name.clone());

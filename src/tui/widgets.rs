@@ -626,7 +626,7 @@ pub mod bottom_pane {
                 LogLevel::Warn => app.theme.warning,
                 LogLevel::Error => app.theme.error,
             };
-            let ts = entry.time.format("%H:%M:%S").to_string();
+            let ts = entry.time.strftime("%H:%M:%S").to_string();
             let rows = super::log_message_rows(&entry.message, width);
             let mut lines: Vec<Line<'static>> = rows
                 .into_iter()
