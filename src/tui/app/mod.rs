@@ -114,7 +114,7 @@ pub enum BottomPane {
 
 #[derive(Debug, Clone)]
 pub struct LogLine {
-    pub time: chrono::DateTime<chrono::Local>,
+    pub time: jiff::ZonedDateTime,
     pub level: LogLevel,
     pub message: String,
 }
@@ -1270,7 +1270,7 @@ impl App {
             0
         };
         self.log.push_back(LogLine {
-            time: chrono::Local::now(),
+            time: jiff::ZonedDateTime::now(),
             level,
             message,
         });

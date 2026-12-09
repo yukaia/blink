@@ -106,10 +106,17 @@ zeroize = "1"
 # Folding composed and decomposed names to one, as APFS does; see
 # `transfer::destination_key`.
 unicode-normalization = "0.1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# The type suppaftp's MDTM returns; see `ftp_impl`. The version and features
-# suppaftp already uses, so nothing new is compiled.
-jiff = { version = "1", default-features = false, features = ["std"] }
+# Timestamps: remote mtimes, MDTM (the type suppaftp returns; see `ftp_impl`)
+# and the log pane's local clock. The same crate suppaftp and russh-sftp use.
+# `tz-system` finds the machine's time zone; `tzdb-zoneinfo` reads its rules
+# from /usr/share/zoneinfo, and `tzdb-bundle-platform` embeds them only where
+# the OS has none of its own (Windows).
+jiff = { version = "1", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+    "tzdb-bundle-platform",
+] }
 bytes = "1"
 parking_lot = "0.12"
 

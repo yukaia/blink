@@ -1536,7 +1536,7 @@ impl Transport for SftpTransport {
                 attrs.size.unwrap_or(0),
                 attrs
                     .mtime
-                    .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0)),
+                    .and_then(|t| jiff::Timestamp::from_second(i64::from(t)).ok()),
                 attrs.permissions,
             ));
         }
@@ -1802,7 +1802,7 @@ impl Transport for SftpTransport {
             attrs.size.unwrap_or(0),
             attrs
                 .mtime
-                .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0)),
+                .and_then(|t| jiff::Timestamp::from_second(i64::from(t)).ok()),
             attrs.permissions,
         )))
     }

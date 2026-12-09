@@ -11,10 +11,4 @@
 # justify should be a dependency bump instead.
 
 [advisories]
-ignore = [
-    # chrono is unmaintained (warning only, not a vulnerability). blink uses
-    # it directly, but russh-sftp and suppaftp depend on it too, so dropping
-    # our own use would not remove it from the tree. Revisit once both of
-    # those crates have moved off chrono.
-    "RUSTSEC-2026-0543",
-]
+ignore = []
