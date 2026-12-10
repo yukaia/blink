@@ -173,6 +173,11 @@ pub enum AppEvent {
         /// [`crate::tui::plan::WalkResult::local_dirs`]. Always empty for an
         /// upload walk.
         local_dirs: Vec<std::path::PathBuf>,
+        /// Picked entries left out of the plan, one sanitized line each
+        /// saying why: for an upload, a symlink owned by another user or
+        /// one pointing at nothing (see `plan::upload_source`). Always
+        /// empty for a download walk.
+        refused: Vec<String>,
         kind: crate::checkpoint::CheckpointKind,
     },
 

@@ -454,6 +454,7 @@ impl App {
                 unsafe_skipped,
                 unverifiable_uploads,
                 local_dirs,
+                refused,
                 kind,
             } => {
                 // The plan names paths on the server the walk ran on, and its
@@ -461,6 +462,9 @@ impl App {
                 // where nobody chose to, over files nobody was asked about.
                 if connection != self.connection {
                     return;
+                }
+                for why in refused {
+                    self.push_log(LogLevel::Warn, why);
                 }
                 // Said before the overwrite prompt opens, so its count is
                 // not a mystery: these may collide with nothing at all.

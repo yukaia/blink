@@ -798,8 +798,7 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
 ) -> Result<()> {
     // Guards `part` too: it is `remote_path` plus a literal suffix.
     check_ftp_path("stor", remote_path)?;
-    let total = tokio::fs::metadata(local_path).await?.len();
-    let mut local = tokio::fs::File::open(local_path).await?;
+    let (mut local, total) = super::open_upload_source(local_path).await?;
 
     // Stream into the remote partial (`remote_part_path`) and rename onto
     // the final name only on success, so an interrupted upload never leaves

@@ -155,7 +155,17 @@ impl App {
             let mut symlinks_skipped: usize = 0;
             let mut unencodable_skipped: usize = 0;
             let mut unreadable_skipped: usize = 0;
+            let mut refused: Vec<String> = Vec::new();
             for (local, remote, is_dir) in roots {
+                // A link the user picked is planned as its target, and
+                // another user's is refused: see `plan::upload_source`.
+                let local = match crate::tui::plan::upload_source(&local).await {
+                    Ok(source) => source,
+                    Err(why) => {
+                        refused.push(why);
+                        continue;
+                    }
+                };
                 let chunk = if is_dir {
                     let walk = walk_local(&local, &remote).await;
                     match walk {
@@ -208,6 +218,7 @@ impl App {
                 unsafe_skipped: 0,
                 unverifiable_uploads: conflicts.unverifiable,
                 local_dirs: Vec::new(),
+                refused,
                 kind: CheckpointKind::Upload,
             });
         });
@@ -374,6 +385,7 @@ impl App {
                 unsafe_skipped,
                 unverifiable_uploads: 0,
                 local_dirs,
+                refused: Vec::new(),
                 kind: CheckpointKind::Download,
             });
         });
@@ -506,6 +518,70 @@ mod tests {
 
     fn logged(a: &App, needle: &str) -> bool {
         a.log.iter().any(|l| l.message.contains(needle))
+    }
+
+    /// Picking `own.txt`, the user's link, and `planted.txt`, one owned by
+    /// someone else (the thread made to run as another id, so the test's
+    /// own links look planted; `own.txt` is checked first, as itself):
+    /// the first is planned as its target, the second refused with a
+    /// reason in the log.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_link_is_planned_as_its_target_or_refused() {
+        let home = crate::paths::test_home();
+        let target = home.path().join("real.txt");
+        std::fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, home.path().join("own.txt")).unwrap();
+        let secret = home.path().join("id_ed25519");
+        std::fs::write(&secret, b"PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&secret, home.path().join("planted.txt")).unwrap();
+
+        let plan_for = |name: &'static str, foreign: bool| {
+            let home = home.path().to_path_buf();
+            async move {
+                let mut a = app_on_main(0);
+                a.local.path = home.display().to_string();
+                a.remote.path = "/r".into();
+                a.transport = Some(std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(
+                    crate::transport::mock::MockTransport::new().with_file("/r/.keep", b""),
+                )
+                    as Box<dyn crate::transport::Transport>)));
+                a.transfer_manager = Some(crate::transfer::TransferManager::new(1).0);
+                let mut rx = a.app_event_rx.take().unwrap();
+                if foreign {
+                    crate::transport::EFFECTIVE_UID
+                        .set(Some(rustix::process::geteuid().as_raw() + 1));
+                }
+                a.start_uploads(vec![(name.into(), false)]);
+                let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("the walk reports")
+                    .unwrap();
+                crate::transport::EFFECTIVE_UID.set(None);
+                let AppEvent::WalkComplete { plan, refused, .. } = &ev else {
+                    panic!("expected WalkComplete");
+                };
+                let (plan, refused) = (plan.clone(), refused.clone());
+                a.handle_app_event(ev);
+                (plan, refused, a)
+            }
+        };
+
+        let (plan, refused, _) = plan_for("own.txt", false).await;
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(
+            matches!(&plan[..], [PlannedJob::Upload { local_path, remote_path }]
+                if *local_path == std::fs::canonicalize(&target).unwrap()
+                    && remote_path == "/r/own.txt"),
+            "{plan:?}"
+        );
+
+        let (plan, _, a) = plan_for("planted.txt", true).await;
+        assert!(plan.is_empty(), "{plan:?}");
+        assert!(logged(
+            &a,
+            "planted.txt: it is a symlink owned by another user"
+        ));
     }
 
     fn downloads(paths: &[&str]) -> Vec<PlannedJob> {

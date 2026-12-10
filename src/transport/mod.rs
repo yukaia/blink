@@ -675,18 +675,75 @@ fn planted_symlink(is_symlink: bool, owner: u32, me: u32) -> bool {
 /// behind every job queued ahead. A symlink planted under a folder's name in
 /// between was followed, `O_NOFOLLOW` guarding only the last component.
 pub(crate) async fn refuse_foreign_symlinks_above(local_path: &Path) -> crate::error::Result<()> {
+    refuse_foreign_symlinks_in(local_path, "not downloading into it").await
+}
+
+/// [`refuse_foreign_symlinks_above`], the error ending with `refusal`.
+async fn refuse_foreign_symlinks_in(local_path: &Path, refusal: &str) -> crate::error::Result<()> {
     for dir in local_path.ancestors().skip(1) {
         if dir.as_os_str().is_empty() {
             continue;
         }
         if foreign_symlink(dir).await {
             return Err(crate::error::BlinkError::transport(format!(
-                "{} is a symlink owned by another user — not downloading into it",
+                "{} is a symlink owned by another user — {refusal}",
                 dir.display()
             )));
         }
     }
     Ok(())
+}
+
+/// Open the local file an upload sends, with its size.
+///
+/// The upload's path was planned earlier: by a walk that skipped symlinks,
+/// or, for a link the user picked, as the link's target (see
+/// `plan::upload_source`). The upload runs later, after an overwrite prompt
+/// that can stay open indefinitely, and in a folder other users can write
+/// to, one of them could swap a symlink in under the planned name, or a
+/// folder's above it, in between: followed, it uploaded whatever it pointed
+/// at (an SSH key, say) under the planned name. So, as for a download's
+/// partial, neither is followed: another user's link above the file is
+/// refused, and the file itself is opened with `O_NOFOLLOW`. `O_NONBLOCK`
+/// keeps a FIFO from waiting for a writer, and what was opened must be a
+/// regular file. Its size is read from the open file, not the path.
+///
+/// Windows needs privilege to create symlinks, so it gets no equivalent of
+/// the link checks.
+pub(crate) async fn open_upload_source(
+    local_path: &Path,
+) -> crate::error::Result<(tokio::fs::File, u64)> {
+    use crate::error::BlinkError;
+    refuse_foreign_symlinks_in(local_path, "not uploading from it").await?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(local_path).await {
+        Ok(f) => f,
+        // O_NOFOLLOW's error differs by system (ELOOP, EMLINK on FreeBSD);
+        // the link itself says what happened.
+        Err(e) => {
+            let is_link = tokio::fs::symlink_metadata(local_path)
+                .await
+                .is_ok_and(|m| m.file_type().is_symlink());
+            if is_link {
+                return Err(BlinkError::transport(format!(
+                    "{} is a symlink, not the file planned — not uploading it",
+                    local_path.display()
+                )));
+            }
+            return Err(e.into());
+        }
+    };
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(BlinkError::transport(format!(
+            "{} is not a regular file — not uploading it",
+            local_path.display()
+        )));
+    }
+    Ok((file, meta.len()))
 }
 
 /// Drop the sidecar once the download has been renamed into place.
@@ -2184,6 +2241,70 @@ mod tests {
         let err = refuse_foreign_symlinks_above(&file).await.unwrap_err();
         EFFECTIVE_UID.set(None);
         assert!(err.to_string().contains("owned by another user"), "{err}");
+    }
+
+    // open_upload_source
+
+    #[tokio::test]
+    async fn an_upload_source_is_opened_with_its_size() {
+        let home = crate::paths::test_home();
+        let file = home.path().join("f.txt");
+        std::fs::write(&file, b"12345").unwrap();
+        let (_, len) = open_upload_source(&file).await.unwrap();
+        assert_eq!(len, 5);
+    }
+
+    /// The walk saw a file; someone swapped in a link to a private file
+    /// before the upload ran. The swap is refused, not followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_source_swapped_for_a_symlink_is_refused() {
+        let home = crate::paths::test_home();
+        let secret = home.path().join("id_ed25519");
+        std::fs::write(&secret, b"PRIVATE").unwrap();
+        let planned = home.path().join("notes.txt");
+        std::os::unix::fs::symlink(&secret, &planned).unwrap();
+        let err = open_upload_source(&planned).await.unwrap_err();
+        assert!(err.to_string().contains("is a symlink"), "{err}");
+    }
+
+    /// A FIFO is refused at once rather than waiting for a writer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_source_that_is_not_a_regular_file_is_refused() {
+        let home = crate::paths::test_home();
+        let fifo = home.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err =
+            tokio::time::timeout(std::time::Duration::from_secs(5), open_upload_source(&fifo))
+                .await
+                .expect("must not wait for a writer")
+                .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    /// A folder above the source swapped for another user's link is
+    /// refused, as for a download; the user's own link is followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_symlink_above_an_upload_source_refuses_it() {
+        let home = crate::paths::test_home();
+        let target = home.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("f.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(&target, home.path().join("link")).unwrap();
+        let file = home.path().join("link/f.txt");
+
+        open_upload_source(&file)
+            .await
+            .expect("the user's own link is theirs to use");
+
+        EFFECTIVE_UID.set(Some(rustix::process::geteuid().as_raw() + 1));
+        let err = open_upload_source(&file).await.unwrap_err();
+        EFFECTIVE_UID.set(None);
+        assert!(err.to_string().contains("owned by another user"), "{err}");
+        assert!(err.to_string().contains("not uploading"), "{err}");
     }
 
     // join_remote
