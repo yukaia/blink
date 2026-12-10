@@ -45,21 +45,24 @@ fails as not found. FTP has the same limit. Fixing it means turning
 `Transport` trait, `join_remote`, transfer jobs, checkpoints. That's large
 for names that are rare on servers in use.
 
-## Pasted text is typed as keystrokes, on Windows
+## Check pasting on a real Windows console
 
-Fixed elsewhere 2026-12-10: bracketed paste is on while the TUI is up, and
-`App::handle_paste` puts a paste into the open text field, newlines and
-control characters dropped. crossterm has no bracketed paste for the
-Windows console (it reads input records, and refuses the command), so
-there a paste still arrives as a keystroke per character, a newline as
-Enter. A two-line paste into the rename prompt submits it, and the rest
-runs on the main view: on the remote pane, `D` then `y` deletes the file
-just renamed.
+The Windows console has no bracketed paste in crossterm, so a paste
+arrives as keys, a newline as Enter: a two-line paste into the rename
+prompt submitted it and ran the rest as commands on the main view (`D`
+then `y` deleted the file just renamed). Since 2026-12-10, on Windows,
+`tui::event::read_burst` reads the keys already waiting behind each one,
+and a burst of text keys (`burst_as_paste`) becomes one `Event::Paste`:
+put into the open text field, newlines dropped, or ignored on the main
+view. Tested on Linux with a scripted stream only.
 
-Options: read console input through the VT sequences
-(`ENABLE_VIRTUAL_TERMINAL_INPUT`), which crossterm doesn't do; or tell a
-paste from typing by timing, keys arriving faster than anyone types, and
-hold Enter in a text field while they do. Neither is small.
+To check on Windows, in Windows Terminal and the old console host: paste
+two lines into the rename prompt (should stay open, holding both lines'
+text); paste on the main view (nothing should happen); hold an arrow key
+(still moves); type quickly in a text field and press Enter (submits).
+The assumption to confirm is that a paste's key records are all queued
+by the time the first is read. Were they delivered in pieces, a newline
+in a later piece would still be Enter.
 
 ## Features with no tests
 
