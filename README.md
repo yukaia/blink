@@ -16,7 +16,10 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
 - **SFTP** with password, SSH key, and encrypted-key (passphrase prompt) auth.
   A server that takes passwords only through keyboard-interactive (PAM) gets
   the password that way, as OpenSSH does; a failed login says which methods
-  the server would take
+  the server would take. Keys load in the OpenSSH, PKCS#8 and legacy PEM
+  formats, except an *encrypted* ECDSA key in legacy PEM (`BEGIN EC PRIVATE
+  KEY`), which the SSH library can't read: `ssh-keygen -p -f <key>`
+  rewrites it in the OpenSSH format, and blink's error says so
 - **SCP** as transparent SFTP — matches OpenSSH 9.0+ behavior, full feature parity
 - **FTP** with anonymous and password auth — *unencrypted*, and blink says
   so on every connect (see [Security](#protocol)). Prefer FTPS or SFTP
