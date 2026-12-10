@@ -61,6 +61,11 @@ pub fn map_sftp(op: &str, path: &str, err: SftpError) -> BlinkError {
 ///   time. (A connection the server closed before replying comes back as
 ///   `ConnectionError`; before suppaftp 12.1.1 it came back as
 ///   `BadResponse`.)
+/// - `DataConnectionAlreadyOpen` → [`BlinkError::Disconnected`]: suppaftp
+///   13 refuses a command while a transfer stream still holds the control
+///   connection, so this connection can't be used until it's gone. As
+///   `Disconnected`, a transfer gets its retry on a fresh connection
+///   instead of failing.
 /// - `425` (can't open data connection) and `426` (connection closed,
 ///   transfer aborted) → [`BlinkError::Disconnected`]: a lost data
 ///   connection, usually a network blip, which a transfer gets a retry
@@ -80,9 +85,10 @@ pub fn map_sftp(op: &str, path: &str, err: SftpError) -> BlinkError {
 pub fn map_ftp(op: &str, path: &str, err: FtpError) -> BlinkError {
     let detail = format!("{op} {path}: {err}");
     match &err {
-        FtpError::ConnectionError(_) | FtpError::SecureError(_) | FtpError::BadResponse => {
-            BlinkError::disconnected(detail)
-        }
+        FtpError::ConnectionError(_)
+        | FtpError::SecureError(_)
+        | FtpError::BadResponse
+        | FtpError::DataConnectionAlreadyOpen => BlinkError::disconnected(detail),
         FtpError::UnexpectedResponse(r) => match r.status {
             FtpStatus::NotAvailable
             | FtpStatus::CannotOpenDataConnection
@@ -247,6 +253,12 @@ mod tests {
     #[test]
     fn ftp_bad_response_is_disconnected() {
         let e = map_ftp("list", "/x", FtpError::BadResponse);
+        assert!(matches!(e, BlinkError::Disconnected(_)), "{e:?}");
+    }
+
+    #[test]
+    fn ftp_data_connection_already_open_is_disconnected() {
+        let e = map_ftp("retr", "/x", FtpError::DataConnectionAlreadyOpen);
         assert!(matches!(e, BlinkError::Disconnected(_)), "{e:?}");
     }
 
