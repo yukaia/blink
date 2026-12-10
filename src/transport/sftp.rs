@@ -1658,8 +1658,7 @@ impl Transport for SftpTransport {
         remote_path: &str,
         progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
     ) -> Result<()> {
-        let total = tokio::fs::metadata(local_path).await?.len();
-        let mut local = tokio::fs::File::open(local_path).await?;
+        let (mut local, total) = super::open_upload_source(local_path).await?;
 
         let xfer = self.transfer_session().await?;
         let raw = Arc::clone(&xfer.raw);

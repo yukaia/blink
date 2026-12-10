@@ -1930,6 +1930,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 0,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Upload,
         }
     }
@@ -3669,6 +3670,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 0,
             local_dirs: vec![dir.clone()],
+            refused: Vec::new(),
             kind: CheckpointKind::Download,
         });
         assert_eq!(a.screen, Screen::ConfirmOverwrite);
@@ -4576,6 +4578,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 5,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Upload,
         });
         assert!(
@@ -4607,6 +4610,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 0,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Upload,
         });
 
@@ -4632,6 +4636,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 0,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Upload,
         });
 
@@ -4686,6 +4691,7 @@ mod tests {
             unsafe_skipped: 2,
             unverifiable_uploads: 0,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Download,
         });
         assert!(logged(
@@ -4786,6 +4792,7 @@ mod tests {
             unsafe_skipped: 0,
             unverifiable_uploads: 0,
             local_dirs: Vec::new(),
+            refused: Vec::new(),
             kind: CheckpointKind::Download,
         });
         assert!(logged(

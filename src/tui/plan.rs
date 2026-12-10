@@ -349,6 +349,39 @@ fn walk_too_large() -> BlinkError {
 /// Walk a local subtree rooted at `local_root` and produce a flat plan of
 /// remote mkdirs + file uploads with destinations rooted at `remote_root`.
 /// Mirror image of [`walk_remote`].
+/// Where an upload the user picked, a file or a folder, reads from: `local`
+/// itself, or, when it is a symlink of the user's own, its target. Or why
+/// it is refused, ready for the log.
+///
+/// The local pane lists a link as what it points at, so a link reads as
+/// the file or folder it names. Picking one of the user's own is choosing
+/// its target, and planning the target means the upload opens no link:
+/// `transport::open_upload_source` can then refuse any it meets, a link
+/// swapped in after this. A link owned by another user (and not root) is
+/// refused here, as a download refuses one: in a folder others can write
+/// to, it may have been left to look like a harmless file while pointing
+/// at a private one.
+pub async fn upload_source(local: &Path) -> std::result::Result<PathBuf, String> {
+    let is_link = tokio::fs::symlink_metadata(local)
+        .await
+        .is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return Ok(local.to_path_buf());
+    }
+    if transport::foreign_symlink(local).await {
+        return Err(crate::error::sanitize(format!(
+            "not uploading {}: it is a symlink owned by another user",
+            local.display()
+        )));
+    }
+    tokio::fs::canonicalize(local).await.map_err(|e| {
+        crate::error::sanitize(format!(
+            "not uploading {}: it is a dangling symlink ({e})",
+            local.display()
+        ))
+    })
+}
+
 pub async fn walk_local(local_root: &Path, remote_root: &str) -> Result<WalkResult> {
     walk_local_within(local_root, remote_root, MAX_QUEUED_JOBS).await
 }
@@ -592,6 +625,59 @@ pub fn drop_conflicting(plan: Vec<PlannedJob>, conflicts: &[usize]) -> Vec<Plann
 mod tests {
     use super::*;
     use crate::transport::Transport;
+
+    // -- What a picked upload reads ----------------------------------------
+
+    #[tokio::test]
+    async fn a_picked_file_is_uploaded_from_where_it_is() {
+        let home = crate::paths::test_home();
+        let file = home.path().join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(upload_source(&file).await.unwrap(), file);
+    }
+
+    /// The user's own link, picked, is followed: what is planned is its
+    /// target, so the upload opens no link and the open-time check holds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_link_of_the_users_own_is_uploaded_from_its_target() {
+        let home = crate::paths::test_home();
+        let target = home.path().join("real.txt");
+        std::fs::write(&target, b"x").unwrap();
+        let link = home.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            upload_source(&link).await.unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+    }
+
+    /// The local pane lists a link as what it points at, so a link someone
+    /// else left in `/tmp` looks like any file: it is not followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_link_owned_by_another_user_is_refused() {
+        let home = crate::paths::test_home();
+        let target = home.path().join("id_ed25519");
+        std::fs::write(&target, b"PRIVATE").unwrap();
+        let link = home.path().join("notes.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        crate::transport::EFFECTIVE_UID.set(Some(rustix::process::geteuid().as_raw() + 1));
+        let err = upload_source(&link).await.unwrap_err();
+        crate::transport::EFFECTIVE_UID.set(None);
+        assert!(err.contains("owned by another user"), "{err}");
+        assert!(err.contains("notes.txt"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picked_link_to_nothing_is_refused() {
+        let home = crate::paths::test_home();
+        let link = home.path().join("dangling");
+        std::os::unix::fs::symlink(home.path().join("gone"), &link).unwrap();
+        let err = upload_source(&link).await.unwrap_err();
+        assert!(err.contains("dangling"), "{err}");
+    }
 
     // -- Download conflicts ------------------------------------------------
 

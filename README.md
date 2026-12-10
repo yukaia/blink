@@ -946,6 +946,16 @@ Applied to:
   user's destination tree, and an A→B→A symlink cycle can't loop the
   walker. Single-file `View` of a symlink still works — that's an
   explicit per-file action.
+- **Uploads don't follow a symlink someone else put in their way.** The
+  local pane lists a link as what it points at. One of your own that you
+  pick is uploaded from its target; one owned by another user (not root)
+  is refused with a reason in the log, since in a folder others can write
+  to, such as `/tmp`, it could look like a harmless file while pointing at
+  your SSH key. Each upload then opens its file without following a link
+  (`O_NOFOLLOW`) and refuses another user's link in a folder above it, so
+  one swapped in between planning and sending, while an overwrite prompt
+  waits, say, is refused rather than read. On Unix; Windows needs
+  privilege to create symlinks.
 - **Recursive uploads skip local file names that aren't valid UTF-8.**
   Sending a lossily-decoded name (`\u{FFFD}` in place of the bad bytes)
   would upload the file under a name that isn't its own and that nothing
