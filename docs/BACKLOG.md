@@ -68,17 +68,19 @@ in a later piece would still be Enter.
 
 ## Features with no tests
 
-From `cargo llvm-cov` on 2026-12-10 (95.2% of lines, 94.1% of functions,
-re-run after the FTP upload modes and the Windows paste fix).
+From `cargo llvm-cov` on 2026-12-10: 95.3% of lines, 94.2% of functions.
 Re-run it before picking one up; `cargo llvm-cov report --text` marks each
-line run zero times. The app-event arms listed before are covered now
-(`tui/app/events.rs` from 74% to 94%); what is left there is stale-result
-guards, singular nouns and the transfer-event forwarder task.
-Lines added since that no test runs: test-only stubs;
-`EventStream::next`'s live terminal read and Windows-only burst call
-(below); and `run_one`'s retry once a fresh connection opens, which
-needs a server to reconnect to (its test can't connect, by design).
+line run zero times. Apart from test-only stubs, this is what no test
+runs:
 
+- `run_one`'s return when a cancel lands between a job finishing and it
+  being marked, and a worker whose start signal never comes. Both are
+  races the code closes; forcing either needs a pause point in the
+  dispatcher.
+- The "no image preview: <why>" line, which depends on the terminal's
+  environment variables (`TMUX` and the like): a test would have to set
+  them for the whole process.
+- Two checkpoint-flush failures that go only to the debug log.
 - **Things that need a real terminal.** `App::run`'s normal path (its
   cleanup after a terminal error is covered), `tui::run` and
   `run_with_session`, raw mode, the panic hook's UI-thread check,

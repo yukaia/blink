@@ -953,6 +953,8 @@ mod tests {
         mkdir: fn() -> crate::error::Result<()>,
         progress: Vec<(Duration, u64)>,
         close_hangs: bool,
+        /// Counts the closes, shared with the test.
+        closes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Scripted {
@@ -961,6 +963,7 @@ mod tests {
                 mkdir: || Ok(()),
                 progress: Vec::new(),
                 close_hangs: false,
+                closes: Arc::default(),
             }
         }
     }
@@ -1038,6 +1041,7 @@ mod tests {
             unreachable!()
         }
         async fn close(&mut self) -> crate::error::Result<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
             if self.close_hangs {
                 std::future::pending::<()>().await;
             }
@@ -1184,6 +1188,124 @@ mod tests {
         assert_eq!(state, TransferState::Complete);
         assert_eq!(probes, ["/in/sub"]);
         assert!(direct.is_empty(), "{direct:?}");
+    }
+
+    /// A job whose connection was lost runs again on a fresh one, and
+    /// completes there. (The test after this covers a fresh connection
+    /// that can't be opened.) The pooled connection is a stand-in whose
+    /// mkdir fails as lost; the fresh one is to the in-process FTP server.
+    #[tokio::test]
+    async fn a_lost_connection_is_retried_on_a_fresh_one_that_works() {
+        use crate::transport::ftp_impl::integration::{Faults, Store, start_server, test_session};
+        let store: Store = Default::default();
+        let (port, connects, _log) = start_server(Store::clone(&store), Faults::default()).await;
+
+        let (manager, _rx) = TransferManager::new(1);
+        let pool = Pool::new();
+        pool.put(
+            Box::new(Scripted {
+                mkdir: || Err(BlinkError::disconnected("reset")),
+                ..Scripted::new()
+            }),
+            1,
+        );
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let dispatcher = Dispatcher::spawn_with_pool(
+            manager.clone(),
+            test_session(port),
+            Some(zeroize::Zeroizing::new("pw".into())),
+            ev_tx,
+            crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
+            pool,
+        );
+        let id = manager.enqueue_mkdir("/made".into()).unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = manager.job(id).unwrap().state;
+                if matches!(state, TransferState::Complete | TransferState::Failed(_)) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the job ends");
+        dispatcher.shutdown().await;
+
+        assert_eq!(state, TransferState::Complete);
+        assert!(store.lock().await.contains_key("/made/"));
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "one fresh connection");
+    }
+
+    /// Pooled connections beyond the parallelism limit are closed, off
+    /// the loop, as soon as it runs: here two parked for a limit of one.
+    #[tokio::test]
+    async fn idle_connections_beyond_the_limit_are_closed() {
+        let (manager, _rx) = TransferManager::new(1);
+        let closes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let pool = Pool::new();
+        for _ in 0..2 {
+            pool.put(
+                Box::new(Scripted {
+                    closes: Arc::clone(&closes),
+                    ..Scripted::new()
+                }),
+                2,
+            );
+        }
+        let dispatcher = spawn_with(&manager, pool);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while closes.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the excess one is closed");
+        dispatcher.shutdown().await;
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            2,
+            "and the other at shutdown"
+        );
+    }
+
+    /// A panic with a formatted message (a `String`, where a literal is a
+    /// `&str`) still names its cause in the failure.
+    #[tokio::test]
+    async fn a_formatted_panic_message_is_kept() {
+        let (manager, _rx) = TransferManager::new(1);
+        let pool = Pool::new();
+        pool.put(
+            Box::new(Scripted {
+                // A runtime value: with only literals the message is
+                // folded into a `&str` at compile time.
+                mkdir: || {
+                    let n = std::hint::black_box(7);
+                    panic!("transport bug #{n}")
+                },
+                ..Scripted::new()
+            }),
+            1,
+        );
+        let dispatcher = spawn_with(&manager, pool);
+        let id = manager.enqueue_mkdir("/a".into()).unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = manager.job(id).unwrap().state;
+                if matches!(state, TransferState::Failed(_)) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the job fails");
+        dispatcher.shutdown().await;
+        let TransferState::Failed(why) = state else {
+            unreachable!()
+        };
+        assert!(why.contains("transport bug #7"), "{why}");
     }
 
     /// An FTP `QUIT` to a server that vanished waited for a reply until TCP
