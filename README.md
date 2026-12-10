@@ -185,9 +185,10 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
 Seven built-in themes — `dracula`, `aura`, `nord`, `solarized-dark`,
 `solarized-osaka`, `tokyo-night`, `cyberpunk-neon` — user-supplied themes
 drop in as INI files in the themes directory. **`t`** cycles through
-available themes from either the session selector or the main view, with
-the choice persisted to `config.ini` automatically. A theme file that
-won't load is reported in the log and skipped.
+available themes from either the session selector or the main view, and
+saves the choice: to `config.ini`, or, while connected to a session that
+sets its own theme, to that session's file. A theme file that won't load
+is reported in the log and skipped.
 
 Themes are 24-bit colour. When the terminal doesn't say it supports that
 (`COLORTERM=truecolor` or `24bit`, or a terminal known to, such as kitty,
@@ -667,13 +668,15 @@ off and leaves the terminal's own text selection alone.
   directory) to enter it; a remote file to download it, or a local file to
   upload it — just that file, whatever else is selected.
 - **Scroll wheel** moves the cursor in the pane under the mouse, the
-  transfer list, and the session list, and scrolls the log and the viewer.
+  transfer list, and the session list, and scrolls the log, the viewer and
+  the help overlay.
 - **Click** the TRANSFERS / LOG tabs to switch them, and a transfer to select
   it; a click anywhere else in the bottom pane focuses it, and so does the
   wheel over the transfer list or the log. In the session selector, click a session to
   select it and double-click to connect.
 
-Prompts and modals ignore the mouse, and so do clicks with Ctrl or Alt held.
+Prompts and other modals ignore the mouse, and so do clicks with Ctrl or
+Alt held.
 With capture on, most terminals need Shift held to select text.
 
 ## Supported viewer formats
@@ -696,23 +699,26 @@ Display caps at 1 MB.
 
 **Bare filenames recognised without an extension:**
 `README`, `LICENSE` / `LICENCE`, `Makefile`, `GNUmakefile`, `Dockerfile`,
-`justfile`, `CHANGELOG`, `AUTHORS`, `CONTRIBUTORS`, `TODO`, `NOTICE`, and the
-shell dotfiles `.bashrc`, `.zshrc`, `.profile`, `.bash_profile`,
-`.bash_aliases`
+`Containerfile`, `justfile`, `CHANGELOG`, `AUTHORS`, `CONTRIBUTORS`, `TODO`,
+`NOTICE`, the shell dotfiles `.bashrc`, `.zshrc`, `.profile`,
+`.bash_profile`, `.bash_aliases`, and `.env`, `.gitconfig`,
+`.editorconfig`. So are `.env.*`, `Dockerfile.*` and `Containerfile.*`
+(`.env.local`, `Dockerfile.dev`).
 
 **Recognised extensions, by category:**
 
 | Category    | Extensions                                                    |
 | ----------- | ------------------------------------------------------------- |
 | Generic     | `txt`, `md`, `rst`, `log`                                     |
-| Config      | `ini`, `conf`, `cfg`, `config`, `env`, `gitignore`, `gitattributes`, `editorconfig` |
-| Data        | `json`, `jsonc`, `yaml`, `yml`, `toml`, `xml`, `csv`, `tsv`   |
+| Config      | `ini`, `conf`, `cfg`, `config`, `properties`, `env`, `gitignore`, `gitattributes`, `editorconfig` |
+| Data        | `json`, `jsonc`, `yaml`, `yml`, `toml`, `xml`, `csv`, `tsv`, `proto` |
 | Web         | `html`, `htm`, `css`, `scss`, `sass`, `less`                  |
-| JavaScript  | `js`, `mjs`, `cjs`, `ts`, `jsx`, `tsx`                        |
-| Systems     | `rs`, `c`, `h`, `cpp`, `cxx`, `cc`, `hpp`, `go`               |
+| JavaScript  | `js`, `mjs`, `cjs`, `ts`, `mts`, `cts`, `jsx`, `tsx`          |
+| Systems     | `rs`, `c`, `h`, `cpp`, `cxx`, `cc`, `hpp`, `hh`, `hxx`, `go`, `zig` |
 | Scripting   | `py`, `pyw`, `pyi`, `rb`, `lua`, `pl`, `r`, `php`             |
-| JVM/.NET    | `java`, `kt`, `swift`, `cs`                                   |
-| Shell       | `sh`, `bash`, `zsh`, `fish`, `ps1`, `bat`                     |
+| JVM, .NET, mobile | `java`, `kt`, `kts`, `scala`, `dart`, `swift`, `cs`     |
+| Shell       | `sh`, `bash`, `zsh`, `fish`, `ps1`, `psm1`, `psd1`, `bat`, `cmd` |
+| Build       | `mk`, `dockerfile`                                            |
 | Database    | `sql`                                                         |
 | Patches     | `diff`, `patch`                                               |
 | Release     | `nfo`                                                         |
@@ -738,7 +744,7 @@ language for (`src/highlight.rs::lang_for_name`) is recognised too.
 
 ```
 src/
-├── main.rs              entrypoint, CLI parsing, terminal lifecycle
+├── main.rs              entrypoint, CLI parsing and subcommands, log file setup
 ├── error.rs             one error enum to rule them all
 ├── paths.rs             platform config / session / theme / checkpoint dirs; sync_parent_dir helper
 ├── config.rs            global config.ini load / save (preserves unknown keys)
@@ -754,6 +760,7 @@ src/
 │   ├── scp.rs           transparent SFTP wrapper (matches OpenSSH 9.0+); delegates via the delegate_inner_transport! macro
 │   ├── ftp.rs           FTP via suppaftp tokio backend
 │   ├── ftps.rs          FTPS via suppaftp + rustls; pinning verifier (signature + cert pin)
+│   ├── ftps_test_certs.rs  test-only: published throwaway TLS certificates for the in-process FTPS server — not secrets
 │   ├── ftp_impl.rs      shared macro that generates the Transport impl for FTP and FTPS; per-call deadline, reconnect after a broken call
 │   └── error_map.rs     maps russh-sftp / suppaftp errors to typed BlinkError variants (NotFound / Permission / Disconnected)
 ├── transfer.rs          TransferManager: queue, state, progress events; MAX_QUEUED_JOBS cap
@@ -1057,8 +1064,9 @@ declaring huge dimensions is still rejected.
 - Saves are atomic: each writes `.<name>.<pid>.<n>.tmp` and renames it
   into place. A crash can leave one of those behind; any over an hour old
   is removed at the next start.
-- `Config::save` round-trips unknown INI keys, so hand-edited or
-  forward-compat options aren't silently dropped on a theme cycle.
+- Saving the theme (`config::save_setting`) replaces that one line of
+  `config.ini` and nothing else, so hand-edited or forward-compat options
+  and comments aren't dropped on a theme cycle.
 - Path-traversal and null-byte validation is applied when loading
   session and theme names from disk.
 
@@ -1142,7 +1150,7 @@ and do not affect blink's MIT license except where noted.
 | [tokio-rustls](https://github.com/rustls/tokio-rustls) | rustls contributors | Async TLS via rustls (reached through `suppaftp`, which re-exports it) |
 | [serde](https://github.com/serde-rs/serde) | David Tolnay, Erick Tryzelaar | Serialisation framework |
 | [serde_json](https://github.com/serde-rs/json) | David Tolnay, Erick Tryzelaar | JSON serialisation (checkpoints) |
-| [directories](https://github.com/dirs-dev/directories-rs) | Simon Ochsenreither | Config-dir path on platforms other than Linux, macOS and Windows (those three are resolved directly) |
+| [directories](https://github.com/dirs-dev/directories-rs) | Simon Ochsenreither | The home folder, where the local pane starts (the config folder is resolved directly) |
 | [clap](https://github.com/clap-rs/clap) | clap contributors | CLI argument parsing |
 | [thiserror](https://github.com/dtolnay/thiserror) | David Tolnay | Error derive macro |
 | [image](https://github.com/image-rs/image) | image-rs contributors | Image decoding (PNG, JPEG, GIF, WebP) |
@@ -1151,7 +1159,7 @@ and do not affect blink's MIT license except where noted.
 | [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) | RustCrypto contributors | Wipe in-memory passwords on drop |
 | [icy_sixel](https://github.com/mkrueger/icy_sixel) | Mike Krüger | Sixel image encoding |
 | [parking_lot](https://github.com/Amanieu/parking_lot) | Amanieu d'Antras | Faster synchronisation primitives |
-| [libc](https://github.com/rust-lang/libc) | The Rust Project Developers | `O_NOFOLLOW` for opening partial downloads and their sidecars (Unix only) |
+| [libc](https://github.com/rust-lang/libc) | The Rust Project Developers | `O_NOFOLLOW` for opening partial downloads and their sidecars, and `O_NONBLOCK` so opening a FIFO for the viewer or as a sidecar can't hang (Unix only) |
 | [hmac](https://github.com/RustCrypto/MACs) | RustCrypto contributors | HMAC-SHA1, to match hashed host names in known_hosts |
 | [sha1](https://github.com/RustCrypto/hashes) | RustCrypto contributors | SHA-1 for those hashed host names |
 | [unicode-width](https://github.com/unicode-rs/unicode-width) | unicode-rs contributors | Display width of names and text, for truncating and padding them in the panes |
