@@ -15,7 +15,7 @@ requirement, so it moves when russh moves. blink is on a pre-release
 `rsa` is done: russh 0.65.2 relaxed its pin to `rsa 0.10`, the lockfile is on
 `rsa 0.10.0`, and the RUSTSEC-2023-0071 ignore and README caveat are gone.
 
-Last checked 2026-12-09: russh 0.66.1, the latest and what blink is on, pins
+Last checked 2026-12-10: russh 0.66.1, the latest and what blink is on, pins
 `ssh-key =0.7.0-rc.13`. `ssh-key 0.7.0` is out, but no russh release uses it
 yet.
 
@@ -90,8 +90,8 @@ still arrives as keys; Windows Terminal delivers it that way regardless.
 ## A terminal error skips the run loop's cleanup
 
 Found in the `tui/event.rs` audit (2026-11-20). `events.next().await?` in
-`App::run` (`tui/app/mod.rs`), like `terminal.draw()?` beside it, returns
-straight out of `run`, past the dispatcher shutdown and
+`App::run` (`tui/app/mod.rs`), like `terminal.clear()?`, `terminal.draw()?`
+and `self.after_draw(terminal)?` beside it, returns straight out of `run`, past the dispatcher shutdown and
 `flush_checkpoints()` after the loop. crossterm reports a failed terminal
 read (the terminal going away) as an error. Checkpoint marks are batched,
 so the jobs finished since the last flush are lost and transferred again on
@@ -118,19 +118,26 @@ symlinks, so it gets no equivalent.
 
 ## Features with no tests
 
-From `cargo llvm-cov` on 2026-11-17, after a pass over the previous list
-(now 93% of lines, 92% of functions). Re-run it before picking one up;
-`cargo llvm-cov --json` lists functions with a count of zero. In rough
-order of value:
+From `cargo llvm-cov` on 2026-12-10 (94.6% of lines, 94.2% of functions;
+up from 93% and 92% on 2026-11-17). Re-run it before picking one up;
+`cargo llvm-cov report --text` marks each line run zero times. The
+app-driven transfer starts (`start_upload_walk`, `start_download_walk`,
+`confirm_overwrite_proceed`) are covered now, bar their "not connected" and
+"nothing selected" guards. In rough order of value:
 
-- **App events.** `tui/app/events.rs` is at 68%. Unrun arms of
-  `handle_app_event`: most of `Connected` (choosing the local folder,
-  queuing post-connect offers), `ConnectKeyNeedsPassphrase` after a
-  wrong passphrase, `LocalListFailed`, `Renamed`, `WalkComplete` and
-  `WalkFailed`, and `ViewLoaded`'s NFO and over-limit paths.
-- **Starting transfers.** `tui/app/transfers.rs`: `start_upload_walk`,
-  `start_download_walk`, and `confirm_overwrite_proceed`'s skip path,
-  driven from the app rather than the walk functions underneath.
+- **App events.** `tui/app/events.rs` is at 74%. Unrun:
+  - `TransferEvent::Started` marking the job `in_progress` in its
+    checkpoint, which resume relies on;
+  - the plain-FTP warning logged on every `ftp://` connect, which the
+    README's Security section promises;
+  - most of `Connected`: the session's `local_dir` (and the log line when
+    it's missing), the failed FTPS pin save;
+  - `ConnectKeyNeedsPassphrase` after a wrong passphrase;
+  - `LocalListFailed`, `Renamed`, `WalkFailed`, and `WalkComplete`'s
+    skipped-symlink and non-UTF-8 lines;
+  - `ViewLoaded` for an image (choosing the protocol, or why there is
+    none) and for an NFO;
+  - `RemotePartsRemoved`.
 - **Things that need a real terminal.** `App::run`, `tui::run` and
   `run_with_session`, raw mode, the panic hook's UI-thread check,
   `viewer::after_draw` (writes to stdout) and `main`'s dispatch. The
