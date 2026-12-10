@@ -4260,6 +4260,194 @@ mod tests {
         assert_eq!(a.log.len(), lines, "another connection's");
     }
 
+    /// Results that answer an earlier connection, or a folder since left,
+    /// change nothing: applied, they would put another server's failure in
+    /// the log, or another folder's rows in the pane.
+    #[tokio::test]
+    async fn stale_results_change_nothing() {
+        let mut a = app_on_main(0);
+        a.remote.path = "/here".into();
+        // Connected, so a result applied would list somewhere.
+        a.transport = Some(Arc::new(tokio::sync::Mutex::new(Box::new(
+            crate::transport::mock::MockTransport::new(),
+        )
+            as Box<dyn crate::transport::Transport>)));
+        let old = a.connection + 1;
+        let lines = a.log.len();
+        for ev in [
+            AppEvent::ListFailed {
+                connection: old,
+                path: "/here".into(),
+                error: "e".into(),
+            },
+            AppEvent::RenameFailed {
+                connection: old,
+                from: "/here/a".into(),
+                error: "e".into(),
+            },
+            AppEvent::MkdirDone {
+                connection: old,
+                path: "/here/d".into(),
+            },
+            AppEvent::MkdirFailed {
+                connection: old,
+                path: "/here/d".into(),
+                error: "e".into(),
+            },
+            AppEvent::LinkResolved {
+                connection: old,
+                dir: "/here".into(),
+                name: "link".into(),
+                is_dir: true,
+                download: false,
+            },
+            AppEvent::LinkResolved {
+                connection: a.connection,
+                dir: "/left".into(),
+                name: "link".into(),
+                is_dir: true,
+                download: false,
+            },
+        ] {
+            a.handle_app_event(ev);
+        }
+        assert_eq!(a.log.len(), lines, "{:?}", a.log);
+        assert_eq!(a.remote.path, "/here");
+        assert!(a.remote_listing.is_none(), "nothing listed");
+
+        let rows = a.local.all_rows().len();
+        a.handle_app_event(AppEvent::LocalListed {
+            path: "/somewhere/else".into(),
+            entries: vec![PaneEntry::new("stray.txt".into(), false, 1)],
+            unreadable: 0,
+        });
+        assert_eq!(a.local.all_rows().len(), rows, "another folder's listing");
+    }
+
+    /// The user cancelled before the connect resolved: its transport is
+    /// dropped, not taken for a connection.
+    #[tokio::test]
+    async fn a_connect_resolving_after_its_cancel_is_dropped() {
+        let mut a = connecting_again();
+        a.pending_session = None;
+        a.handle_app_event(AppEvent::Connected {
+            attempt: 2,
+            connected: crate::transport::Connected {
+                transport: Box::new(crate::transport::mock::MockTransport::new()),
+                new_cert_pin: None,
+            },
+        });
+        assert!(a.transport.is_none());
+        assert!(a.current_session.is_none());
+        assert!(a.dispatcher.is_none());
+    }
+
+    /// Likewise a passphrase request: the prompt doesn't open over the
+    /// screen the user went back to.
+    #[test]
+    fn a_passphrase_request_after_a_cancel_opens_nothing() {
+        let mut a = connecting_again();
+        a.pending_session = None;
+        a.screen = Screen::SessionSelect;
+        a.handle_app_event(AppEvent::ConnectKeyNeedsPassphrase { attempt: 2 });
+        assert_eq!(a.screen, Screen::SessionSelect);
+    }
+
+    /// One skipped entry is said in the singular, for each kind of skip.
+    #[test]
+    fn a_single_skip_is_said_in_the_singular() {
+        let mut a = app_on_main(0);
+        a.handle_app_event(AppEvent::WalkComplete {
+            connection: a.connection,
+            plan: Vec::new(),
+            conflict_indices: Vec::new(),
+            symlinks_skipped: 1,
+            unencodable_skipped: 1,
+            unreadable_skipped: 1,
+            unsafe_skipped: 0,
+            unverifiable_uploads: 0,
+            local_dirs: Vec::new(),
+            refused: Vec::new(),
+            kind: CheckpointKind::Upload,
+        });
+        assert!(logged(
+            &a,
+            "skipped 1 entry whose type couldn't be read on this computer"
+        ));
+        assert!(logged(&a, "skipped 1 entry whose name is not valid UTF-8"));
+        assert!(logged(&a, "skipped 1 symlink during walk"));
+    }
+
+    /// An FTPS certificate's prompt is called one, where it waits and
+    /// where it expires.
+    #[test]
+    fn a_certificate_prompt_is_named_as_one() {
+        let mut a = app_on_main(0);
+        a.screen = Screen::Rename;
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.handle_app_event(AppEvent::HostKeyUnknown {
+            subject: crate::tui::event::TrustSubject::FtpsCertificate,
+            host: "h".into(),
+            key_type: "certificate".into(),
+            fingerprint: "AB:CD".into(),
+            decision_tx: tx,
+        });
+        assert!(logged(&a, "a certificate prompt for h is waiting"));
+
+        let mut a = app();
+        a.pending_session = Some(Session::from_url("ftps://me@host").unwrap());
+        a.screen = Screen::ConfirmHostKey;
+        let mut prompt = pending_host_key();
+        prompt.subject = crate::tui::event::TrustSubject::FtpsCertificate;
+        prompt.opened_at = std::time::Instant::now()
+            - crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT
+            - std::time::Duration::from_secs(1);
+        a.pending_host_key = Some(prompt);
+        a.handle_app_event(AppEvent::ConnectFailed {
+            attempt: a.connect_attempt,
+            error: "tls: rejected".into(),
+        });
+        assert!(logged(&a, "the certificate prompt timed out"));
+    }
+
+    /// The connection's transfer manager reaches the App through the task
+    /// `Connected` starts, tagged with the connection; progress, once
+    /// there, does nothing but wake the loop.
+    #[tokio::test]
+    async fn transfer_events_are_forwarded_tagged_with_their_connection() {
+        let _home = crate::paths::test_home();
+        let mut a = app();
+        let mut rx = a.app_event_rx.take().unwrap();
+        a.pending_session = Some(Session::from_url("sftp://me@host.example").unwrap());
+        let attempt = a.connect_attempt;
+        a.handle_app_event(AppEvent::Connected {
+            attempt,
+            connected: crate::transport::Connected {
+                transport: Box::new(crate::transport::mock::MockTransport::new()),
+                new_cert_pin: None,
+            },
+        });
+        a.transfer_manager.as_ref().unwrap().pause();
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(AppEvent::Transfer { connection, event }) = rx.recv().await {
+                    return (connection, event);
+                }
+            }
+        })
+        .await
+        .expect("forwarded");
+        assert_eq!(forwarded.0, a.connection);
+        assert!(matches!(forwarded.1, TransferEvent::Paused));
+
+        let lines = a.log.len();
+        a.handle_app_event(AppEvent::Transfer {
+            connection: a.connection,
+            event: TransferEvent::Progress,
+        });
+        assert_eq!(a.log.len(), lines);
+    }
+
     #[test]
     fn a_failed_walk_says_which_kind_failed() {
         let mut a = app_on_main(0);

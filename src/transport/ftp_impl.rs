@@ -1349,7 +1349,7 @@ mod tests {
 /// new version cannot tell "encodes current behaviour" from "encodes the new
 /// library's behaviour". Landed first, it is a differential test.
 #[cfg(test)]
-mod integration {
+pub(crate) mod integration {
     use std::collections::HashMap;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
@@ -1364,13 +1364,13 @@ mod integration {
     use crate::transport::ftp::FtpTransport;
 
     /// Absolute path -> file contents. A key ending in `/` is a directory.
-    pub(super) type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    pub(crate) type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
     /// Every control-channel command the server received, verbatim and in
     /// order. Some behaviour is invisible from the result alone — a resume
     /// that silently restarts still lands the correct bytes — so tests assert
     /// on what was *issued*, not only on what came back.
-    pub(super) type Log = Arc<Mutex<Vec<String>>>;
+    pub(crate) type Log = Arc<Mutex<Vec<String>>>;
 
     /// TEST-NET-1 (RFC 5737): reserved for documentation, never routed, so
     /// a client that dials it gets no answer.
@@ -1389,7 +1389,7 @@ mod integration {
     /// `refuse_part_rnto` by RNTO, and
     /// `oversized_greeting` before any command.
     #[derive(Clone, Default)]
-    pub(super) struct Faults {
+    pub(crate) struct Faults {
         /// PASV reply carrying an out-of-range octet.
         pub bad_pasv_octet: bool,
         /// PASV reply naming [`FOREIGN_PASV_IP`] rather than this server,
@@ -1551,7 +1551,7 @@ mod integration {
         format!("\0symlink:{path}")
     }
 
-    fn test_session(port: u16) -> Session {
+    pub(crate) fn test_session(port: u16) -> Session {
         Session {
             name: "it".to_string(),
             protocol: Protocol::Ftp,
@@ -1573,7 +1573,7 @@ mod integration {
     /// accepted control connections. Only the connect test reads the counter,
     /// to assert a single connection; FTP has no equivalent of the SFTP
     /// harness's pool-reuse test, so nothing here asserts reuse.
-    pub(super) async fn start_server(store: Store, faults: Faults) -> (u16, Arc<AtomicUsize>, Log) {
+    pub(crate) async fn start_server(store: Store, faults: Faults) -> (u16, Arc<AtomicUsize>, Log) {
         let listener = if faults.ipv6 {
             TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
                 .await
