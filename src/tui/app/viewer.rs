@@ -645,6 +645,84 @@ mod tests {
         }
     }
 
+    // --- what a fetched file becomes ---
+
+    /// The viewer, loading, given `bytes` as file `name` of kind `kind`.
+    fn loaded(
+        a: &mut App,
+        name: &str,
+        kind: crate::preview::FileViewKind,
+        bytes: &'static [u8],
+    ) -> ViewerKind {
+        a.viewer = Some(Viewer {
+            name: name.into(),
+            kind: ViewerKind::Loading,
+            id: 3,
+        });
+        a.screen = Screen::Viewer;
+        a.handle_app_event(crate::tui::event::AppEvent::ViewLoaded {
+            viewer_id: 3,
+            name: name.into(),
+            kind,
+            bytes: bytes::Bytes::from_static(bytes),
+        });
+        a.viewer.take().unwrap().kind
+    }
+
+    fn text_of(kind: &ViewerKind) -> Vec<String> {
+        let ViewerKind::Text { tokens, .. } = kind else {
+            panic!("not text");
+        };
+        tokens
+            .iter()
+            .map(|line| line.iter().map(|(_, t)| t.as_str()).collect())
+            .collect()
+    }
+
+    /// Scene NFO art is CP437: its box drawing comes out as box drawing,
+    /// not replacement characters. A UTF-8 one (as Kodi writes) is read as
+    /// UTF-8.
+    #[test]
+    fn an_nfo_file_is_read_as_cp437_unless_it_is_utf8() {
+        let mut a = app_on_main(0);
+        let kind = loaded(
+            &mut a,
+            "release.nfo",
+            crate::preview::FileViewKind::Text,
+            b"\xc9\xcd\xbb\r\n\xc8\xcd\xbc",
+        );
+        assert_eq!(text_of(&kind), ["╔═╗", "╚═╝"]);
+
+        let kind = loaded(
+            &mut a,
+            "movie.nfo",
+            crate::preview::FileViewKind::Text,
+            "<title>Amélie</title>".as_bytes(),
+        );
+        assert_eq!(text_of(&kind), ["<title>Amélie</title>"]);
+    }
+
+    /// An image is shown when there is a graphics protocol to draw it
+    /// with, and owes a draw; without one the viewer says why instead.
+    #[test]
+    fn an_image_needs_a_graphics_protocol_to_be_shown() {
+        let mut a = app_on_main(0);
+        a.config.terminal.image_preview = ImagePreviewMode::Kitty;
+        a.image_needs_redraw = false;
+        let kind = loaded(&mut a, "i.png", crate::preview::FileViewKind::Image, b"png");
+        assert!(matches!(kind, ViewerKind::Image { .. }), "{kind:?}");
+        assert!(a.image_needs_redraw);
+
+        a.config.terminal.image_preview = ImagePreviewMode::None;
+        a.image_needs_redraw = false;
+        let kind = loaded(&mut a, "i.png", crate::preview::FileViewKind::Image, b"png");
+        let ViewerKind::Unsupported(why) = kind else {
+            panic!("{kind:?}");
+        };
+        assert!(why.contains("no supported graphics protocol"), "{why}");
+        assert!(!a.image_needs_redraw);
+    }
+
     // --- image rendering ---
 
     fn viewing_image(render: ImageRender) -> App {
