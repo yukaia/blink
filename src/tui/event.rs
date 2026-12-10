@@ -24,6 +24,9 @@ use crate::transport::RemoteEntry;
 pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    /// Text pasted into the terminal, whole: with bracketed paste on (see
+    /// `tui::enter_screen`), it isn't typed as keys.
+    Paste(String),
     Tick,
     /// The terminal changed size; ratatui reads the new one on the next draw.
     Resize,
@@ -354,6 +357,9 @@ impl EventStream {
                             }
                             Some(Ok(CrosstermEvent::Mouse(m))) if wanted_mouse(&m) => {
                                 return Ok(Event::Mouse(m));
+                            }
+                            Some(Ok(CrosstermEvent::Paste(text))) => {
+                                return Ok(Event::Paste(text));
                             }
                             Some(Ok(_)) => continue,
                             Some(Err(e)) => return Err(e.into()),

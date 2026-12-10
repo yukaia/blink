@@ -63,7 +63,99 @@ fn apply_credential_edit(buf: &mut String, key: &KeyEvent) -> bool {
     apply_text_edit(buf, key)
 }
 
+/// The characters of a paste that go into a text field: all but control
+/// characters. A newline in particular is not Enter, and the field's own
+/// `Enter` is still what submits it.
+fn pasted_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().filter(|c| !c.is_control())
+}
+
+/// Append a paste to `buf`; whether anything went in.
+fn paste_into(buf: &mut String, text: &str) -> bool {
+    let before = buf.len();
+    buf.extend(pasted_chars(text));
+    buf.len() != before
+}
+
 impl App {
+    /// Put pasted text into the text field on screen, if one is; anything
+    /// else ignores it.
+    ///
+    /// With bracketed paste on, the terminal hands a paste over as one
+    /// event. It used to arrive as a keystroke per character, so a newline
+    /// in it submitted the prompt and the rest ran as commands on the main
+    /// view: on the remote pane, `D` then `y` deleted the file just renamed.
+    pub(super) fn handle_paste(&mut self, text: String) {
+        // It may be a password: wiped however this returns.
+        let text = zeroize::Zeroizing::new(text);
+        match self.screen {
+            Screen::NewSession => {
+                if paste_into(&mut self.new_session_input, &text) {
+                    self.new_session_error = None;
+                }
+            }
+            Screen::EditSession => {
+                if let Some(f) = self.edit_session_form.as_mut()
+                    && let Some(v) = f.current_value_mut()
+                    && paste_into(v, &text)
+                {
+                    f.error = None;
+                }
+            }
+            Screen::Rename => {
+                if paste_into(&mut self.rename_input, &text) {
+                    self.rename_error = None;
+                }
+            }
+            Screen::Mkdir => {
+                if paste_into(&mut self.mkdir_input, &text) {
+                    self.mkdir_error = None;
+                }
+            }
+            Screen::SaveSession => {
+                if paste_into(&mut self.save_session_input, &text) {
+                    self.save_session_error = None;
+                }
+            }
+            Screen::Search => {
+                if paste_into(&mut self.search_input, &text) {
+                    self.apply_search_filter();
+                }
+            }
+            Screen::PasswordPrompt => self.paste_credential(&text, false),
+            Screen::KeyPassphrasePrompt => self.paste_credential(&text, true),
+            _ => {}
+        }
+    }
+
+    /// Paste into the password (or, with `passphrase`, the passphrase)
+    /// buffer, all of it or none: its capacity is fixed so the secret is
+    /// never copied to a new allocation, and cut short to fit, it would be
+    /// a wrong password with nothing to say why.
+    fn paste_credential(&mut self, text: &str, passphrase: bool) {
+        let buf = if passphrase {
+            &mut self.passphrase_input
+        } else {
+            &mut self.password_input
+        };
+        let adding: usize = pasted_chars(text).map(char::len_utf8).sum();
+        if adding == 0 {
+            return;
+        }
+        if buf.len() + adding > super::CREDENTIAL_CAPACITY {
+            let what = if passphrase { "passphrase" } else { "password" };
+            self.push_log(
+                LogLevel::Warn,
+                format!("paste ignored: too long for the {what} field"),
+            );
+            return;
+        }
+        buf.extend(pasted_chars(text));
+        if passphrase {
+            self.passphrase_error = None;
+        }
+    }
+
     pub(super) fn handle_session_select(&mut self, key: KeyEvent) {
         if is_chord(key.modifiers) && matches!(key.code, KeyCode::Char(_)) {
             return;
@@ -2164,5 +2256,121 @@ mod tests {
         assert_eq!(a.screen, Screen::ConfirmOverwrite);
         assert!(a.pending_overwrite.is_some());
         assert!(!logged(&a, "not connected"), "a rename was attempted");
+    }
+
+    // --- paste -------------------------------------------------------------------
+
+    /// The backlog's case: a two-line paste into the rename prompt used to
+    /// submit it at the newline, and the rest landed on the main view as
+    /// commands, `D` opening the delete prompt and `y` confirming it.
+    #[test]
+    fn a_paste_stays_in_the_field_it_was_pasted_into() {
+        let mut a = app_on_main(1);
+        a.screen = Screen::Rename;
+        a.rename_input = "old".into();
+        a.rename_error = Some("stale".into());
+        a.handle_paste("report\nDaily summary y\r\n".into());
+        assert_eq!(a.screen, Screen::Rename);
+        assert_eq!(a.rename_input, "oldreportDaily summary y");
+        assert_eq!(a.rename_error, None);
+        assert!(a.pending_delete.is_none());
+    }
+
+    #[test]
+    fn a_paste_with_no_field_open_does_nothing() {
+        for screen in [Screen::Main, Screen::Viewer, Screen::ConfirmQuit] {
+            let mut a = app_on_main(2);
+            a.active_pane = Pane::Remote;
+            a.screen = screen.clone();
+            a.handle_paste("Dyq\n".into());
+            assert_eq!(a.screen, screen);
+            assert!(!a.should_quit);
+            assert!(a.pending_delete.is_none());
+        }
+    }
+
+    #[test]
+    fn control_characters_in_a_paste_are_dropped() {
+        let mut a = app_on_main(0);
+        a.screen = Screen::Mkdir;
+        a.handle_paste("a\tb\x1b[31mc\u{7f}d\u{9b}e".into());
+        assert_eq!(a.mkdir_input, "ab[31mcde");
+    }
+
+    #[test]
+    fn a_paste_filters_the_pane_being_searched() {
+        let mut a = app_on_main(3);
+        a.open_search();
+        a.handle_paste("file001\n".into());
+        assert_eq!(a.screen, Screen::Search);
+        assert_eq!(a.local.filter.as_deref(), Some("file001"));
+    }
+
+    #[test]
+    fn a_paste_into_the_edit_form_goes_to_its_focused_text_field() {
+        let mut a = editing();
+        let f = a.edit_session_form.as_mut().unwrap();
+        f.focused = EditField::Host;
+        f.host.clear();
+        f.error = Some("stale".into());
+        a.handle_paste("example.org\n".into());
+        let f = a.edit_session_form.as_ref().unwrap();
+        assert_eq!(f.host, "example.org");
+        assert_eq!(f.error, None);
+
+        let before = a.edit_session_form.as_ref().unwrap().accept_invalid_certs;
+        a.edit_session_form.as_mut().unwrap().focused = EditField::AcceptInvalidCerts;
+        a.handle_paste(" ".into());
+        let f = a.edit_session_form.as_ref().unwrap();
+        assert_eq!(f.accept_invalid_certs, before, "a paste is not a toggle");
+    }
+
+    #[test]
+    fn the_session_url_and_save_name_prompts_take_a_paste() {
+        let mut a = app();
+        a.screen = Screen::NewSession;
+        a.new_session_error = Some("stale".into());
+        a.handle_paste("sftp://me@host\n".into());
+        assert_eq!(a.new_session_input, "sftp://me@host");
+        assert_eq!(a.new_session_error, None);
+        assert_eq!(a.screen, Screen::NewSession, "not submitted");
+
+        let mut a = app_on_main(0);
+        a.screen = Screen::SaveSession;
+        a.handle_paste("prod".into());
+        assert_eq!(a.save_session_input, "prod");
+    }
+
+    /// A pasted password goes in without the buffer growing, as a typed
+    /// one does: growing copies the secret and leaves the old copy unwiped.
+    #[test]
+    fn a_pasted_password_fills_the_fixed_buffer_in_place() {
+        let mut a = app();
+        a.screen = Screen::PasswordPrompt;
+        let cap = a.password_input.capacity();
+        a.handle_paste("hunter2\n".into());
+        assert_eq!(a.password_input.as_str(), "hunter2");
+        assert_eq!(a.password_input.capacity(), cap);
+        assert_eq!(a.screen, Screen::PasswordPrompt, "not submitted");
+
+        a.screen = Screen::KeyPassphrasePrompt;
+        a.passphrase_error = Some("stale".into());
+        a.handle_paste("pass phrase".into());
+        assert_eq!(a.passphrase_input.as_str(), "pass phrase");
+        assert_eq!(a.passphrase_error, None);
+    }
+
+    /// One that doesn't fit is refused whole: cut short, it would be a
+    /// wrong password with nothing to say why.
+    #[test]
+    fn a_pasted_password_too_long_for_the_buffer_is_refused_whole() {
+        let mut a = app();
+        a.screen = Screen::PasswordPrompt;
+        typed(&mut a, "ab");
+        let cap = a.password_input.capacity();
+        a.handle_paste("x".repeat(super::super::CREDENTIAL_CAPACITY - 1));
+        assert_eq!(a.password_input.as_str(), "ab");
+        assert_eq!(a.password_input.capacity(), cap);
+        assert!(logged(&a, "too long"), "{:?}", a.log);
     }
 }

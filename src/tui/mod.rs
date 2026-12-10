@@ -194,8 +194,17 @@ fn first_failure<const N: usize>(steps: [io::Result<()>; N]) -> io::Result<()> {
 }
 
 /// Switch `out` to the alternate screen, capturing the mouse if `mouse`.
+///
+/// Bracketed paste goes on too, so a paste arrives as one
+/// [`event::Event::Paste`] rather than a keystroke per character, where a
+/// newline was Enter and the rest ran as commands. Not on Windows:
+/// crossterm reads the console's input records there, which have no
+/// pastes, and its console API refuses the command, which would stop blink
+/// starting on an older console. A paste there still arrives as keys.
 fn enter_screen(out: &mut impl io::Write, mouse: bool) -> io::Result<()> {
     execute!(out, EnterAlternateScreen)?;
+    #[cfg(not(windows))]
+    execute!(out, crossterm::event::EnableBracketedPaste)?;
     if mouse {
         execute!(out, EnableMouseCapture)?;
     }
@@ -203,9 +212,14 @@ fn enter_screen(out: &mut impl io::Write, mouse: bool) -> io::Result<()> {
 }
 
 /// Undo [`enter_screen`] and show the cursor. Shared by [`restore`] and the
-/// panic hook, so the two ways out leave the terminal the same.
+/// panic hook, so the two ways out leave the terminal the same. Bracketed
+/// paste left on would wrap the shell's next paste in markers it may not
+/// expect.
 fn leave_screen(out: &mut impl io::Write) -> io::Result<()> {
-    execute!(out, LeaveAlternateScreen, DisableMouseCapture, Show)
+    execute!(out, LeaveAlternateScreen, DisableMouseCapture)?;
+    #[cfg(not(windows))]
+    execute!(out, crossterm::event::DisableBracketedPaste)?;
+    execute!(out, Show)
 }
 
 /// Run the TUI to completion. Always restores the terminal even on error.
@@ -313,6 +327,10 @@ mod tests {
     const MOUSE_ON: &str = "\x1b[?1000h";
     const MOUSE_OFF: &str = "\x1b[?1000l";
     const SHOW_CURSOR: &str = "\x1b[?25h";
+    #[cfg(not(windows))]
+    const PASTE_ON: &str = "\x1b[?2004h";
+    #[cfg(not(windows))]
+    const PASTE_OFF: &str = "\x1b[?2004l";
 
     fn written(f: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
         let mut out = Vec::new();
@@ -323,7 +341,19 @@ mod tests {
     #[test]
     fn entering_switches_to_the_alternate_screen_without_the_mouse() {
         let out = written(|o| enter_screen(o, false));
-        assert_eq!(out, ALT_SCREEN_ON);
+        assert!(out.starts_with(ALT_SCREEN_ON), "{out:?}");
+        assert!(!out.contains(MOUSE_ON), "{out:?}");
+    }
+
+    /// A paste arrives whole, not as keystrokes, and the shell gets its
+    /// terminal back without it.
+    #[cfg(not(windows))]
+    #[test]
+    fn bracketed_paste_is_on_while_the_tui_is_up() {
+        let out = written(|o| enter_screen(o, false));
+        assert!(out.contains(PASTE_ON), "{out:?}");
+        let out = written(leave_screen);
+        assert!(out.contains(PASTE_OFF), "{out:?}");
     }
 
     #[test]
