@@ -314,7 +314,10 @@ pub enum AppEvent {
 }
 
 pub struct EventStream {
-    crossterm: CrosstermEventStream,
+    /// Made on the first [`EventStream::next`], not with the stream: making
+    /// one starts reading the terminal, and a test that never reads an
+    /// event (the run loop's first draw failing, say) may have no terminal.
+    crossterm: Option<CrosstermEventStream>,
     tick: Interval,
     app: mpsc::UnboundedReceiver<AppEvent>,
     /// Set by [`drain_progress`] when collapsing a burst of progress events
@@ -326,7 +329,7 @@ pub struct EventStream {
 impl EventStream {
     pub fn new(tick_rate: Duration, app: mpsc::UnboundedReceiver<AppEvent>) -> Self {
         Self {
-            crossterm: CrosstermEventStream::new(),
+            crossterm: None,
             tick: tick_interval(tick_rate),
             app,
             deferred: None,
@@ -338,6 +341,7 @@ impl EventStream {
         if let Some(ev) = self.deferred.take() {
             return Ok(Event::App(ev));
         }
+        let crossterm = self.crossterm.get_or_insert_with(CrosstermEventStream::new);
         loop {
             tokio::select! {
                     // Bias the arms so keystrokes and app events drain before
@@ -347,7 +351,7 @@ impl EventStream {
                     // keyboard response while a recursive walk is feeding
                     // events. Ordering: key → app → tick.
                     biased;
-                    ev = self.crossterm.next() => {
+                    ev = crossterm.next() => {
                         match ev {
                             Some(Ok(CrosstermEvent::Key(k))) => {
                                 // Only presses: Windows also reports each
