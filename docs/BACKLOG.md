@@ -68,11 +68,16 @@ in a later piece would still be Enter.
 
 ## Features with no tests
 
-From `cargo llvm-cov` on 2026-12-10 (95.1% of lines, 94.2% of functions).
+From `cargo llvm-cov` on 2026-12-10 (95.2% of lines, 94.1% of functions,
+re-run after the FTP upload modes and the Windows paste fix).
 Re-run it before picking one up; `cargo llvm-cov report --text` marks each
 line run zero times. The app-event arms listed before are covered now
 (`tui/app/events.rs` from 74% to 94%); what is left there is stale-result
 guards, singular nouns and the transfer-event forwarder task.
+Lines added since that no test runs: test-only stubs;
+`EventStream::next`'s live terminal read and Windows-only burst call
+(below); and `run_one`'s retry once a fresh connection opens, which
+needs a server to reconnect to (its test can't connect, by design).
 
 - **Things that need a real terminal.** `App::run`'s normal path (its
   cleanup after a terminal error is covered), `tui::run` and

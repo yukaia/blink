@@ -1007,8 +1007,7 @@ pub async fn ftp_probe_upload_folder<T: TokioTlsStream + Send>(
         .build_hasher()
         .finish();
     let name = format!(".blink-probe-{:08x}", tag as u32);
-    let target = super::join_remote(dir, &name)
-        .ok_or_else(|| BlinkError::transport(format!("probe {dir}: not a folder path")))?;
+    let target = format!("{}/{name}", dir.trim_end_matches('/'));
     check_ftp_path("stor", &target)?;
     let part = super::remote_part_path(&target);
 
@@ -1019,6 +1018,9 @@ pub async fn ftp_probe_upload_folder<T: TokioTlsStream + Send>(
 
     let (outcome, left) = match ftp_rename(stream, &part, &target).await {
         Ok(()) => (super::UploadProbe::Renames, target),
+        // Not left to the DELE below to find out: it would fail as lost
+        // too (so no test tells the two apart), but only after sending a
+        // command down a connection already known to be gone.
         Err(e @ BlinkError::Disconnected(_)) => return Err(e),
         Err(_) => (super::UploadProbe::RefusesRenames, part),
     };
@@ -1453,6 +1455,10 @@ mod integration {
         pub refuse_part_rnto: bool,
         /// Refuse every RNTO, as an anonymous "incoming" folder does.
         pub refuse_rnto: bool,
+        /// Close the control connection, with no reply, on RNTO.
+        pub drop_on_rnto: bool,
+        /// Close the control connection, with no reply, on DELE.
+        pub drop_on_dele: bool,
         /// Refuse every STOR with `553`: a folder this login can't write to.
         pub refuse_stor: bool,
         /// Answer SIZE with this instead of the stored file's length.
@@ -1895,6 +1901,12 @@ mod integration {
                     rename_from = arg.clone();
                     w.write_all(b"350 ready for RNTO\r\n").await?;
                 }
+                "RNTO" | "DELE"
+                    if (cmd == "RNTO" && faults.drop_on_rnto)
+                        || (cmd == "DELE" && faults.drop_on_dele) =>
+                {
+                    return Ok(());
+                }
                 "RNTO" => {
                     let mut files = store.lock().await;
                     // No server renames onto a folder.
@@ -2223,6 +2235,55 @@ mod integration {
         assert_eq!(report.outcome, super::super::UploadProbe::RefusesRenames);
         assert_eq!(report.stranded, None);
         assert!(files.is_empty(), "{:?}", files.keys());
+    }
+
+    /// A connection lost in the middle of a probe is reported as lost, not
+    /// taken for a folder that refuses renames, which would send every
+    /// upload into it on that connection straight to its name.
+    #[tokio::test]
+    async fn a_connection_lost_during_the_probe_is_not_a_refusal() {
+        for faults in [
+            Faults {
+                drop_on_rnto: true,
+                ..Faults::default()
+            },
+            Faults {
+                drop_on_dele: true,
+                ..Faults::default()
+            },
+            Faults {
+                refuse_rnto: true,
+                drop_on_dele: true,
+                ..Faults::default()
+            },
+        ] {
+            let (report, _) = probe_with(faults).await;
+            assert!(
+                matches!(report, Err(crate::error::BlinkError::Disconnected(_))),
+                "{report:?}"
+            );
+        }
+    }
+
+    /// A probe of the root names its file without a doubled slash.
+    #[tokio::test]
+    async fn the_root_folder_can_be_probed() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let (port, _c, _log) = start_server(
+            Arc::clone(&store),
+            Faults {
+                refuse_rnto: true,
+                deny_dele: true,
+                ..Faults::default()
+            },
+        )
+        .await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        let report = transport.probe_upload_folder("/").await.unwrap();
+        let stranded = report.stranded.unwrap();
+        assert!(stranded.starts_with("/.blink-probe-"), "{stranded}");
     }
 
     /// Where not even the probe can be stored, nothing can be uploaded.
