@@ -263,6 +263,14 @@ pub enum AppEvent {
         host: String,
     },
 
+    /// An upload's folder was probed for the first time on this connection:
+    /// see [`crate::transfer::UploadFolders`]. From the upload walk or a
+    /// transfer worker.
+    UploadProbed {
+        connection: u64,
+        probe: crate::transfer::NewProbe,
+    },
+
     /// Discarding an upload checkpoint removed its unfinished uploads'
     /// partial files from the server: how many, and what couldn't be.
     RemotePartsRemoved {

@@ -45,31 +45,6 @@ fails as not found. FTP has the same limit. Fixing it means turning
 `Transport` trait, `join_remote`, transfer jobs, checkpoints. That's large
 for names that are rare on servers in use.
 
-## FTP uploads into folders that don't allow renaming
-
-Found in the `ftp_impl.rs` audit (2026-11-19); left as it is for now.
-Every FTP/FTPS upload is stored as `<name>.<hash>.blink-part` and renamed
-into place (`ftp_upload` → `ftp_rename`), so an interrupted upload never
-leaves a truncated file under the real name. Anonymous "incoming" folders
-typically allow `STOR` but refuse `RNFR`/`RNTO` and `DELE`: there every
-upload fails at the rename, and leaves a `.blink-part` the login can't
-remove either.
-
-Options weighed so far:
-
-- **Upload again straight to the final name** when the rename is refused
-  for permission reasons and nothing is in the way. Works, but costs a
-  second full transfer and the truncation protection, and only on servers
-  that leave no other way.
-- **Upload straight to the final name from the start** for a folder known
-  to refuse renames: needs a way to know (a per-connection memory after the
-  first refusal, or a session setting).
-- **Keep refusing**, with an error that says why and names the stranded
-  partial.
-
-Whatever is chosen, the stranded `.blink-part` needs a story too: the
-checkpoint discard tries to delete it, and that `DELE` is refused as well.
-
 ## Pasted text is typed as keystrokes, on Windows
 
 Fixed elsewhere 2026-12-10: bracketed paste is on while the TUI is up, and

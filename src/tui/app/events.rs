@@ -129,6 +129,7 @@ impl App {
                     .parallel_downloads
                     .unwrap_or(self.config.general.parallel_downloads);
                 let (manager, mut events_rx) = TransferManager::new(parallelism);
+                self.upload_folders = Default::default();
                 let dispatcher = Dispatcher::spawn(
                     manager.clone(),
                     session.clone(),
@@ -137,6 +138,10 @@ impl App {
                     // Same store the initial connect used, so a
                     // "trust once" is not re-asked per worker.
                     self.pending_trust.clone(),
+                    crate::transfer::dispatcher::Probing {
+                        folders: self.upload_folders.clone(),
+                        connection: self.connection,
+                    },
                 );
 
                 // Forwarder: drain the dispatcher's event stream into the App
@@ -773,6 +778,11 @@ impl App {
                     ),
                 );
             }
+            AppEvent::UploadProbed { connection, probe } => {
+                if connection == self.connection {
+                    self.log_upload_probe(probe);
+                }
+            }
             AppEvent::RemotePartsRemoved { removed, failures } => {
                 if removed > 0 {
                     self.push_log(
@@ -976,6 +986,33 @@ impl App {
                     session.name
                 ),
             ),
+        }
+    }
+
+    /// Say what a folder's first probe found. Quiet for a folder that
+    /// renames, as uploads always have; a folder that doesn't is worth
+    /// knowing about, since an interrupted upload there leaves a truncated
+    /// file, and so is a probe file left behind.
+    fn log_upload_probe(&mut self, probe: crate::transfer::NewProbe) {
+        let folder = crate::error::sanitize_line(&probe.folder);
+        if probe.report.outcome == crate::transport::UploadProbe::RefusesRenames {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "{folder} refuses renames: uploading there, and into its \
+                     subfolders, straight to the final names (an interrupted \
+                     upload leaves a truncated file)"
+                ),
+            );
+        }
+        if let Some(left) = probe.report.stranded {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "couldn't remove the upload probe {} (the server refused the delete)",
+                    crate::error::sanitize_line(&left)
+                ),
+            );
         }
     }
 }

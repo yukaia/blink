@@ -888,6 +888,11 @@ impl App {
     /// Remove a discarded upload batch's partial files from the server.
     /// The checkpoint was their only record: left there, they'd sit on the
     /// server for good. One already gone is not a failure.
+    ///
+    /// Not tried in a folder whose uploads go straight to their names (see
+    /// [`crate::session::UploadMode`]): they made no partials, and such a
+    /// folder usually refuses every delete, so each try would only be
+    /// logged as a failure.
     pub(super) fn remove_remote_parts(&mut self, paths: Vec<String>) {
         if paths.is_empty() {
             return;
@@ -896,11 +901,20 @@ impl App {
             return;
         };
         let tx = self.app_event_tx.clone();
+        let mode = self
+            .current_session
+            .as_ref()
+            .map_or(crate::session::UploadMode::Rename, |s| s.upload_mode());
+        let folders = self.upload_folders.clone();
         tokio::spawn(async move {
             let mut transport = t.lock().await;
             let mut removed = 0usize;
             let mut failures = Vec::new();
             for path in paths {
+                let folder = crate::transport::parent_remote(&path);
+                if folders.known_direct(mode, &folder).await {
+                    continue;
+                }
                 match transport.delete_file(&path).await {
                     Ok(()) => removed += 1,
                     Err(crate::error::BlinkError::NotFound(_)) => {}
@@ -1028,6 +1042,44 @@ mod tests {
         EditField, EditSessionForm, OverwritePending, PendingCancel, PendingDelete,
         PostConnectOffer, Viewer, ViewerKind,
     };
+
+    /// Discarding an upload batch skips the parts of a folder known to take
+    /// direct uploads (it made none, and its deletes are refused), and
+    /// removes those elsewhere.
+    #[tokio::test]
+    async fn discarded_parts_are_not_deleted_where_uploads_went_direct() {
+        let mock = crate::transport::mock::MockTransport::new()
+            .with_file("/in/sub/x.blink-part", b"")
+            .with_file("/pub/y.blink-part", b"");
+        let files = mock.files();
+        let mut a = app_on_main(0);
+        a.current_session = Some(Session::from_url("ftp://h.example").unwrap());
+        let mut refusing = crate::transport::mock::MockTransport::new().refusing_renames();
+        a.upload_folders
+            .decide(crate::session::UploadMode::Auto, "/in", &mut refusing)
+            .await
+            .unwrap();
+        a.transport = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            Box::new(mock) as Box<dyn crate::transport::Transport>
+        )));
+        let mut rx = a.app_event_rx.take().unwrap();
+        a.remove_remote_parts(vec![
+            "/in/sub/x.blink-part".into(),
+            "/pub/y.blink-part".into(),
+        ]);
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::tui::event::AppEvent::RemotePartsRemoved { removed, failures } = ev else {
+            panic!("expected RemotePartsRemoved");
+        };
+        assert_eq!(removed, 1);
+        assert!(failures.is_empty(), "{failures:?}");
+        let files = files.lock().unwrap();
+        assert!(files.contains_key("/in/sub/x.blink-part"), "skipped");
+        assert!(!files.contains_key("/pub/y.blink-part"), "removed");
+    }
 
     fn app() -> App {
         App::new(Config::default(), Theme::load("dracula").unwrap())

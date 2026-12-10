@@ -947,9 +947,166 @@ pub fn format_eta(bytes_remaining: u64, bytes_per_sec: u64) -> String {
     format!("{m}:{s:02}")
 }
 
+/// Which folders on this connection take direct uploads, as probes found:
+/// see [`crate::session::UploadMode::Auto`]. Shared by the walk that plans
+/// a batch, which probes the folder uploaded into, and the dispatcher's
+/// workers, which probe for a job no probe covers (a resumed batch: the
+/// checkpoint doesn't say where its batch started). A folder takes the
+/// answer of its nearest probed ancestor, itself included: its subfolders
+/// are not tested, and are taken to behave as it does.
+///
+/// Lives as long as the connection, so each folder is probed once per
+/// connection: in a folder that refuses renames the probe file usually
+/// can't be removed either, and each probe would leave another.
+#[derive(Clone, Default)]
+pub struct UploadFolders(Arc<tokio::sync::Mutex<HashMap<String, crate::transport::UploadProbe>>>);
+
+/// A folder [`UploadFolders::decide`] probed for the first time, and what
+/// it found: for the log.
+#[derive(Debug, Clone)]
+pub struct NewProbe {
+    pub folder: String,
+    pub report: crate::transport::ProbeReport,
+}
+
+impl UploadFolders {
+    /// Whether an upload into `folder` under `mode` goes straight to its
+    /// name. For `Auto`, from the nearest probed ancestor, or else from a
+    /// probe of `folder` itself through `transport`, which is returned
+    /// for the log. An error is the probe's: nothing can be stored there.
+    ///
+    /// The lock is held over the probe, so two workers starting in one
+    /// folder probe it once.
+    pub async fn decide(
+        &self,
+        mode: crate::session::UploadMode,
+        folder: &str,
+        transport: &mut dyn crate::transport::Transport,
+    ) -> crate::error::Result<(bool, Option<NewProbe>)> {
+        use crate::session::UploadMode;
+        use crate::transport::UploadProbe;
+        match mode {
+            UploadMode::Rename => return Ok((false, None)),
+            UploadMode::Direct => return Ok((true, None)),
+            UploadMode::Auto => {}
+        }
+        let mut known = self.0.lock().await;
+        let folder = folder_key(folder);
+        if let Some(found) = nearest(&known, &folder) {
+            return Ok((found == UploadProbe::RefusesRenames, None));
+        }
+        let report = transport.probe_upload_folder(&folder).await?;
+        known.insert(folder.clone(), report.outcome);
+        Ok((
+            report.outcome == UploadProbe::RefusesRenames,
+            Some(NewProbe { folder, report }),
+        ))
+    }
+}
+
+impl UploadFolders {
+    /// Whether uploads into `folder` under `mode` go straight to their
+    /// names, as far as is known without a probe: `Auto` in a folder no
+    /// probe covers is taken to rename.
+    pub async fn known_direct(&self, mode: crate::session::UploadMode, folder: &str) -> bool {
+        use crate::session::UploadMode;
+        match mode {
+            UploadMode::Rename => false,
+            UploadMode::Direct => true,
+            UploadMode::Auto => {
+                let known = self.0.lock().await;
+                nearest(&known, &folder_key(folder))
+                    == Some(crate::transport::UploadProbe::RefusesRenames)
+            }
+        }
+    }
+}
+
+/// The answer for `folder` (keyed) from it or its nearest probed ancestor.
+fn nearest(
+    known: &HashMap<String, crate::transport::UploadProbe>,
+    folder: &str,
+) -> Option<crate::transport::UploadProbe> {
+    let mut at = folder.to_string();
+    loop {
+        if let Some(found) = known.get(&at) {
+            return Some(*found);
+        }
+        if at == "/" {
+            return None;
+        }
+        at = folder_key(&crate::transport::parent_remote(&at));
+    }
+}
+
+/// `folder` as [`UploadFolders`] keys it: without a trailing slash, the
+/// root as `/`.
+fn folder_key(folder: &str) -> String {
+    let trimmed = folder.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- UploadFolders ---------------------------------------------------
+
+    /// A folder is probed once; its subfolders take its answer without a
+    /// probe of their own; a folder elsewhere is probed for itself.
+    #[tokio::test]
+    async fn a_probed_folder_answers_for_its_subfolders() {
+        use crate::session::UploadMode;
+        let folders = UploadFolders::default();
+        let mut t = crate::transport::mock::MockTransport::new().refusing_renames();
+        let probes = t.probes();
+
+        let (direct, new) = folders
+            .decide(UploadMode::Auto, "/in/", &mut t)
+            .await
+            .unwrap();
+        assert!(direct);
+        assert_eq!(new.unwrap().folder, "/in");
+        let (direct, new) = folders
+            .decide(UploadMode::Auto, "/in/photos/2026", &mut t)
+            .await
+            .unwrap();
+        assert!(direct, "inherited");
+        assert!(new.is_none(), "not probed again");
+        assert_eq!(*probes.lock().unwrap(), ["/in"]);
+
+        let mut renaming = crate::transport::mock::MockTransport::new();
+        let (direct, new) = folders
+            .decide(UploadMode::Auto, "/pub", &mut renaming)
+            .await
+            .unwrap();
+        assert!(!direct);
+        assert!(new.is_some(), "a folder of its own");
+    }
+
+    /// The setting's other values decide without asking the server.
+    #[tokio::test]
+    async fn rename_and_direct_need_no_probe() {
+        use crate::session::UploadMode;
+        let folders = UploadFolders::default();
+        let mut t = crate::transport::mock::MockTransport::new();
+        let probes = t.probes();
+        let rename = folders
+            .decide(UploadMode::Rename, "/in", &mut t)
+            .await
+            .unwrap();
+        let direct = folders
+            .decide(UploadMode::Direct, "/in", &mut t)
+            .await
+            .unwrap();
+        assert!(!rename.0 && rename.1.is_none());
+        assert!(direct.0 && direct.1.is_none());
+        assert!(probes.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn a_rate_reads_as_a_size_per_second() {

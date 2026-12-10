@@ -19,6 +19,8 @@
 //! [transfer]
 //! ; overrides the global setting
 //! parallel_downloads = 4
+//! ; FTP and FTPS only: auto | rename | direct (see `UploadMode`)
+//! upload_mode = auto
 //!
 //! [appearance]
 //! ; overrides the global setting
@@ -140,6 +142,43 @@ pub struct SessionListing {
     pub skipped: Vec<String>,
 }
 
+/// How an FTP or FTPS upload puts its file in place. `[transfer]
+/// upload_mode` in a session file; SFTP and SCP always rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadMode {
+    /// Store into a `.blink-part` partial and rename it onto the final name
+    /// once complete, so an interrupted upload never leaves a truncated file
+    /// under the real name.
+    Rename,
+    /// Store straight to the final name: for folders that take uploads but
+    /// refuse renames (and deletes), as anonymous "incoming" folders often
+    /// do. An interrupted upload leaves a truncated file there.
+    Direct,
+    /// Test the folder uploaded into first, with a small probe file stored,
+    /// renamed and removed, and use `Direct` where the rename is refused,
+    /// `Rename` elsewhere. Its subfolders are taken to behave the same.
+    Auto,
+}
+
+impl UploadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Direct => "direct",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "rename" => Some(Self::Rename),
+            "direct" => Some(Self::Direct),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub name: String,
@@ -178,9 +217,28 @@ pub struct Session {
     /// Has no effect when [`Session::accept_invalid_certs`] is false (normal CA
     /// verification is used instead).
     pub cert_sha256: Option<String>,
+
+    /// `[transfer] upload_mode`, when the file sets it. See
+    /// [`Session::upload_mode`] for what applies when it doesn't.
+    pub upload_mode: Option<UploadMode>,
 }
 
 impl Session {
+    /// How this session's uploads put their files in place: `rename` for
+    /// SFTP and SCP whatever the file says, the file's `upload_mode` for
+    /// FTP and FTPS, and without one, `auto` for an anonymous login, whose
+    /// upload folders are the ones that refuse renames, `rename` otherwise.
+    pub fn upload_mode(&self) -> UploadMode {
+        if !matches!(self.protocol, Protocol::Ftp | Protocol::Ftps) {
+            return UploadMode::Rename;
+        }
+        self.upload_mode.unwrap_or(if self.is_anonymous_ftp() {
+            UploadMode::Auto
+        } else {
+            UploadMode::Rename
+        })
+    }
+
     /// An FTP or FTPS session with no username: blink logs in as
     /// `anonymous`, and no password is asked for or sent.
     pub fn is_anonymous_ftp(&self) -> bool {
@@ -374,6 +432,10 @@ impl Session {
             ini.with_section(Some("transfer"))
                 .set("parallel_downloads", p.to_string());
         }
+        if let Some(mode) = self.upload_mode {
+            ini.with_section(Some("transfer"))
+                .set("upload_mode", mode.as_str());
+        }
         if let Some(theme) = &self.theme {
             ini.with_section(Some("appearance")).set("theme", theme);
         }
@@ -549,6 +611,22 @@ impl Session {
                 clamped
             });
 
+        // Refused when unrecognised, not ignored: a misspelt `direct` would
+        // otherwise quietly upload by rename (or the reverse), and the
+        // refusal is reported where the session would have been listed.
+        let upload_mode = match ini
+            .section(Some("transfer"))
+            .and_then(|s| s.get("upload_mode"))
+        {
+            Some(v) => Some(UploadMode::parse(v).ok_or_else(|| {
+                BlinkError::config(format!(
+                    "transfer.upload_mode must be auto, rename or direct, not `{}`",
+                    crate::error::sanitize(v.to_string())
+                ))
+            })?),
+            None => None,
+        };
+
         let theme = match ini.section(Some("appearance")).and_then(|s| s.get("theme")) {
             Some(v) => {
                 config::validate_theme_name(v)?;
@@ -599,6 +677,7 @@ impl Session {
             theme,
             accept_invalid_certs,
             cert_sha256,
+            upload_mode,
         })
     }
 
@@ -815,6 +894,7 @@ impl Session {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         })
     }
 }
@@ -1280,6 +1360,7 @@ mod tests {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         }
     }
 
@@ -1491,6 +1572,73 @@ mod tests {
         let loaded = Session::load_from(&path);
         let _ = std::fs::remove_dir_all(&dir);
         loaded
+    }
+
+    // --- upload_mode ---
+
+    /// An anonymous FTP login probes; a named one renames, as before;
+    /// SFTP and SCP always rename, whatever the file says.
+    #[test]
+    fn the_upload_mode_follows_the_protocol_and_the_login() {
+        let mode = |url: &str, set: Option<UploadMode>| {
+            let mut s = Session::from_url(url).unwrap();
+            s.upload_mode = set;
+            s.upload_mode()
+        };
+        assert_eq!(mode("ftp://h.example", None), UploadMode::Auto);
+        assert_eq!(mode("ftps://h.example", None), UploadMode::Auto);
+        assert_eq!(mode("ftp://me@h.example", None), UploadMode::Rename);
+        assert_eq!(
+            mode("ftp://me@h.example", Some(UploadMode::Direct)),
+            UploadMode::Direct
+        );
+        assert_eq!(
+            mode("ftp://h.example", Some(UploadMode::Rename)),
+            UploadMode::Rename
+        );
+        assert_eq!(
+            mode("sftp://me@h.example", Some(UploadMode::Direct)),
+            UploadMode::Rename
+        );
+    }
+
+    #[test]
+    fn upload_mode_is_saved_and_loaded() {
+        let _home = crate::paths::test_home();
+        for mode in [UploadMode::Auto, UploadMode::Rename, UploadMode::Direct] {
+            let mut s = Session::from_url("ftp://me@h.example").unwrap();
+            s.name = "m".into();
+            s.upload_mode = Some(mode);
+            s.save().unwrap();
+            let back = Session::load_from(&s.path().unwrap()).unwrap();
+            assert_eq!(back.upload_mode, Some(mode));
+        }
+        let mut s = Session::from_url("ftp://me@h.example").unwrap();
+        s.name = "unset".into();
+        s.save().unwrap();
+        let text = std::fs::read_to_string(s.path().unwrap()).unwrap();
+        assert!(
+            !text.contains("upload_mode"),
+            "only written when set: {text}"
+        );
+    }
+
+    /// A misspelt mode refuses the file, with the reason, rather than
+    /// quietly uploading the other way.
+    #[test]
+    fn an_unknown_upload_mode_refuses_the_file() {
+        let err = load_written(
+            "bad-upload-mode",
+            "[session]\nname = s\nprotocol = ftp\nhost = h\nport = 21\nusername = \n\
+             remote_dir = /\n[transfer]\nupload_mode = drect\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("upload_mode must be auto, rename or direct"),
+            "{err}"
+        );
+        assert!(err.contains("drect"), "{err}");
     }
 
     // --- delete ---

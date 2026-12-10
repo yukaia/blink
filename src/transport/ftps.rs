@@ -521,6 +521,7 @@ mod tests {
             theme: None,
             accept_invalid_certs: true,
             cert_sha256: cert_sha256.map(str::to_string),
+            upload_mode: None,
         }
     }
 
@@ -856,6 +857,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: true,
             cert_sha256: pin,
+            upload_mode: None,
         }
     }
 
