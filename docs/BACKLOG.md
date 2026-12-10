@@ -29,9 +29,21 @@ parses the result as PKCS#1 and reports "unexpected ASN.1 DER tag:
 expected INTEGER, got OCTET STRING". The user sees a load error, not a
 passphrase prompt. The same key in OpenSSH or PKCS#8 format loads fine,
 and `ssh-keygen -p -f <key>` converts it to OpenSSH. The unencrypted
-form of the same key loads. Upstream's bug, still there in russh 0.65.1
-(checked 2026-11-13) and not yet reported. There's nothing for blink to do
+form of the same key loads. Upstream's bug, still there in russh 0.66.1
+(checked 2026-12-10: `decode_pkcs5` parses every decrypted key as RSA
+PKCS#1) and not yet reported. There's nothing for blink to do
 beyond, at most, naming the workaround in the error.
+
+## Remote names that aren't UTF-8
+
+Found in the full audit (2026-12-10). russh-sftp is built without its
+`raw-string` feature, so `SftpString` is `String` and a remote name that
+isn't valid UTF-8 arrives lossily decoded. The listing shows it, but every
+operation on it addresses the decoded name, which isn't the file's, and
+fails as not found. FTP has the same limit. Fixing it means turning
+`raw-string` on and carrying raw bytes through every remote path: the
+`Transport` trait, `join_remote`, transfer jobs, checkpoints. That's large
+for names that are rare on servers in use.
 
 ## FTP uploads into folders that don't allow renaming
 
