@@ -88,26 +88,12 @@ hold Enter in a text field while they do. Neither is small.
 
 ## Features with no tests
 
-From `cargo llvm-cov` on 2026-12-10 (94.6% of lines, 94.2% of functions;
-up from 93% and 92% on 2026-11-17). Re-run it before picking one up;
-`cargo llvm-cov report --text` marks each line run zero times. The
-app-driven transfer starts (`start_upload_walk`, `start_download_walk`,
-`confirm_overwrite_proceed`) are covered now, bar their "not connected" and
-"nothing selected" guards. In rough order of value:
+From `cargo llvm-cov` on 2026-12-10 (95.1% of lines, 94.2% of functions).
+Re-run it before picking one up; `cargo llvm-cov report --text` marks each
+line run zero times. The app-event arms listed before are covered now
+(`tui/app/events.rs` from 74% to 94%); what is left there is stale-result
+guards, singular nouns and the transfer-event forwarder task.
 
-- **App events.** `tui/app/events.rs` is at 74%. Unrun:
-  - `TransferEvent::Started` marking the job `in_progress` in its
-    checkpoint, which resume relies on;
-  - the plain-FTP warning logged on every `ftp://` connect, which the
-    README's Security section promises;
-  - most of `Connected`: the session's `local_dir` (and the log line when
-    it's missing), the failed FTPS pin save;
-  - `ConnectKeyNeedsPassphrase` after a wrong passphrase;
-  - `LocalListFailed`, `Renamed`, `WalkFailed`, and `WalkComplete`'s
-    skipped-symlink and non-UTF-8 lines;
-  - `ViewLoaded` for an image (choosing the protocol, or why there is
-    none) and for an NFO;
-  - `RemotePartsRemoved`.
 - **Things that need a real terminal.** `App::run`'s normal path (its
   cleanup after a terminal error is covered), `tui::run` and
   `run_with_session`, raw mode, the panic hook's UI-thread check,

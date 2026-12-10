@@ -2399,6 +2399,41 @@ mod tests {
         assert_eq!(on_disk.jobs[0].status(), crate::checkpoint::JobStatus::Done);
     }
 
+    /// A started job is marked `in_progress` in its checkpoint, and the
+    /// mark reaches disk: resume tells what was running when blink stopped
+    /// from it. Its neighbour is left pending.
+    #[tokio::test]
+    async fn a_started_job_is_marked_in_progress_in_its_checkpoint() {
+        let (mut a, _cleanup) = checkpoint_app("in-progress");
+        a.dispatch_plan(vec![download(1), download(2)], CheckpointKind::Download);
+        let (&id, &(kind, idx)) = a
+            .checkpoint_job_map
+            .iter()
+            .find(|(_, (_, i))| *i == 0)
+            .expect("the plan is recorded");
+        assert_eq!(kind, CheckpointKind::Download);
+
+        a.handle_transfer_event(TransferEvent::Started(job_of(&a, id)));
+        let status = |cp: &crate::checkpoint::Checkpoint, i: usize| cp.jobs[i].status();
+        let cp = &a.active_checkpoints[&CheckpointKind::Download];
+        assert_eq!(status(cp, idx), crate::checkpoint::JobStatus::InProgress);
+        assert_eq!(status(cp, 1), crate::checkpoint::JobStatus::Pending);
+
+        a.flush_checkpoints();
+        let s = a.current_session.as_ref().unwrap();
+        let on_disk = crate::checkpoint::Checkpoint::load(
+            &s.name,
+            &crate::transport::origin_of(s),
+            CheckpointKind::Download,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            status(&on_disk, idx),
+            crate::checkpoint::JobStatus::InProgress
+        );
+    }
+
     /// A terminal whose every draw fails, as crossterm's does once the
     /// terminal has gone away. It still reports a size: `Terminal::new`
     /// asks for one.
@@ -4150,6 +4185,170 @@ mod tests {
         a
     }
 
+    /// An encrypted key asks for its passphrase; asked again after one was
+    /// tried, it says the last was wrong, with the field wiped for the
+    /// next. One for an attempt since replaced changes nothing.
+    #[test]
+    fn a_key_needing_its_passphrase_asks_and_says_when_one_was_wrong() {
+        let mut a = connecting_again();
+        a.handle_app_event(AppEvent::ConnectKeyNeedsPassphrase { attempt: 1 });
+        assert_eq!(a.screen, Screen::Connection, "a stale attempt's");
+
+        a.handle_app_event(AppEvent::ConnectKeyNeedsPassphrase { attempt: 2 });
+        assert_eq!(a.screen, Screen::KeyPassphrasePrompt);
+        assert_eq!(a.passphrase_error, None, "nothing tried yet");
+
+        let capacity = a.passphrase_input.capacity();
+        a.passphrase_input.push_str("wrong");
+        a.passphrase_attempted = true;
+        a.screen = Screen::Connection;
+        a.handle_app_event(AppEvent::ConnectKeyNeedsPassphrase { attempt: 2 });
+        assert_eq!(a.screen, Screen::KeyPassphrasePrompt);
+        assert_eq!(
+            a.passphrase_error.as_deref(),
+            Some("passphrase incorrect, try again")
+        );
+        assert!(a.passphrase_input.is_empty());
+        assert_eq!(a.passphrase_input.capacity(), capacity, "wiped in place");
+    }
+
+    /// A local listing that failed is reported for the folder on show; one
+    /// for a folder since left is not blamed on the new one.
+    #[test]
+    fn a_failed_local_listing_is_reported_for_the_folder_shown() {
+        let mut a = app_on_main(0);
+        a.handle_app_event(AppEvent::LocalListFailed {
+            path: "/elsewhere".into(),
+            error: "denied".into(),
+        });
+        assert!(a.log.iter().all(|l| !l.message.contains("denied")));
+
+        a.handle_app_event(AppEvent::LocalListFailed {
+            path: "/l".into(),
+            error: "denied".into(),
+        });
+        let line = a.log.back().unwrap();
+        assert_eq!(line.level, LogLevel::Error);
+        assert_eq!(line.message, "local list /l failed: denied");
+    }
+
+    /// A finished rename names the two files, not their paths; a folder's
+    /// trailing slash doesn't leave its name empty.
+    #[test]
+    fn a_rename_reports_the_names_it_changed() {
+        let mut a = app_on_main(0);
+        a.handle_app_event(AppEvent::Renamed {
+            connection: a.connection,
+            from: "/srv/old dir/".into(),
+            to: "/srv/new dir/".into(),
+        });
+        let line = a.log.back().unwrap();
+        assert_eq!(line.level, LogLevel::Success);
+        assert_eq!(line.message, "renamed: old dir → new dir");
+
+        let lines = a.log.len();
+        a.handle_app_event(AppEvent::Renamed {
+            connection: a.connection + 1,
+            from: "/srv/a".into(),
+            to: "/srv/b".into(),
+        });
+        assert_eq!(a.log.len(), lines, "another connection's");
+    }
+
+    #[test]
+    fn a_failed_walk_says_which_kind_failed() {
+        let mut a = app_on_main(0);
+        a.handle_app_event(AppEvent::WalkFailed {
+            connection: a.connection,
+            error: "listing /srv: denied".into(),
+            kind: CheckpointKind::Upload,
+        });
+        let line = a.log.back().unwrap();
+        assert_eq!(line.level, LogLevel::Error);
+        assert_eq!(
+            line.message,
+            "preparing uploads failed: listing /srv: denied"
+        );
+
+        let lines = a.log.len();
+        a.handle_app_event(AppEvent::WalkFailed {
+            connection: a.connection + 1,
+            error: "stale".into(),
+            kind: CheckpointKind::Download,
+        });
+        assert_eq!(a.log.len(), lines, "another connection's");
+    }
+
+    /// What a walk left out is said, so the batch isn't taken for whole:
+    /// skipped symlinks as news, names with no remote form as a warning,
+    /// and each picked entry refused with its reason.
+    #[test]
+    fn a_walk_says_what_it_left_out() {
+        let mut a = app_on_main(0);
+        a.transfer_manager = Some(TransferManager::new(1).0);
+        a.handle_app_event(AppEvent::WalkComplete {
+            connection: a.connection,
+            plan: Vec::new(),
+            conflict_indices: Vec::new(),
+            symlinks_skipped: 2,
+            unencodable_skipped: 1,
+            unreadable_skipped: 0,
+            unsafe_skipped: 0,
+            unverifiable_uploads: 0,
+            local_dirs: Vec::new(),
+            refused: vec!["not uploading /tmp/x: it is a symlink owned by another user".into()],
+            kind: CheckpointKind::Upload,
+        });
+        let level = |needle: &str| {
+            a.log
+                .iter()
+                .find(|l| l.message.contains(needle))
+                .map(|l| l.level)
+        };
+        assert_eq!(
+            level("skipped 2 symlinks during walk"),
+            Some(LogLevel::Info)
+        );
+        assert_eq!(
+            level("skipped 1 entry whose name is not valid UTF-8"),
+            Some(LogLevel::Warn)
+        );
+        assert_eq!(
+            level("not uploading /tmp/x: it is a symlink owned by another user"),
+            Some(LogLevel::Warn)
+        );
+    }
+
+    /// Discarding an upload checkpoint says how many partials it removed
+    /// from the server, and names each it couldn't; none removed is not
+    /// news.
+    #[test]
+    fn removing_partial_uploads_reports_what_was_and_wasnt_removed() {
+        let mut a = app_on_main(0);
+        a.handle_app_event(AppEvent::RemotePartsRemoved {
+            removed: 2,
+            failures: vec!["could not remove /srv/a.blink-part: denied".into()],
+        });
+        let levels: Vec<_> = a
+            .log
+            .iter()
+            .map(|l| (l.level, l.message.as_str()))
+            .collect();
+        assert!(levels.contains(&(
+            LogLevel::Info,
+            "removed 2 partial upload(s) from the server"
+        )));
+        assert!(levels.contains(&(LogLevel::Warn, "could not remove /srv/a.blink-part: denied")));
+
+        let mut a = app_on_main(0);
+        let lines = a.log.len();
+        a.handle_app_event(AppEvent::RemotePartsRemoved {
+            removed: 0,
+            failures: Vec::new(),
+        });
+        assert_eq!(a.log.len(), lines);
+    }
+
     /// A cancelled connect that finished anyway was taken for the next
     /// one: its transport, to the first server, paired with the session
     /// now pending.
@@ -5791,6 +5990,97 @@ mod session_and_prompt_tests {
             .find(|l| l.message.contains("routed through SFTP"))
             .expect("the notice is logged");
         assert!(matches!(notice.level, LogLevel::Info));
+    }
+
+    fn level_of(a: &App, needle: &str) -> Option<LogLevel> {
+        a.log
+            .iter()
+            .find(|l| l.message.contains(needle))
+            .map(|l| l.level)
+    }
+
+    /// The README promises this warning on every plain-FTP connect; FTPS,
+    /// being encrypted, gets none.
+    #[tokio::test]
+    async fn a_plain_ftp_connect_warns_that_it_is_unencrypted() {
+        let _home = crate::paths::test_home();
+        for (url, warned) in [
+            ("ftp://me@h.example", true),
+            ("ftps://me@h.example", false),
+            ("sftp://me@h.example", false),
+        ] {
+            let mut a = App::new(Config::default(), Theme::load("dracula").unwrap());
+            let mut s = Session::from_url(url).unwrap();
+            s.name = "s".into();
+            connect(&mut a, s, false);
+            let level = level_of(&a, "is unencrypted");
+            assert_eq!(level.is_some(), warned, "{url}");
+            if warned {
+                assert!(matches!(level, Some(LogLevel::Warn)), "{url}");
+            }
+        }
+    }
+
+    /// A session's `local_dir` opens the local pane there; one that isn't
+    /// there leaves the pane where it was, and says so.
+    #[tokio::test]
+    async fn a_sessions_local_dir_is_where_the_local_pane_opens() {
+        let home = crate::paths::test_home();
+        let dir = home.path().join("work");
+        std::fs::create_dir(&dir).unwrap();
+
+        let mut a = App::new(Config::default(), Theme::load("dracula").unwrap());
+        let mut s = Session::from_url("sftp://me@h.example").unwrap();
+        s.name = "s".into();
+        s.local_dir = Some(dir.clone());
+        connect(&mut a, s, false);
+        assert_eq!(a.local.path, dir.display().to_string());
+
+        let mut a = App::new(Config::default(), Theme::load("dracula").unwrap());
+        let before = a.local.path.clone();
+        let mut s = Session::from_url("sftp://me@h.example").unwrap();
+        s.name = "s".into();
+        s.local_dir = Some(home.path().join("gone"));
+        connect(&mut a, s, false);
+        assert_eq!(a.local.path, before);
+        assert!(matches!(
+            level_of(&a, "not found; keeping"),
+            Some(LogLevel::Warn)
+        ));
+    }
+
+    /// A certificate pin the user asked to save but that couldn't be is an
+    /// error, not a note: the next connect would trust any certificate. The
+    /// connection itself goes ahead, holding the pin in memory.
+    #[tokio::test]
+    async fn an_ftps_pin_that_cannot_be_saved_is_an_error() {
+        let _home = crate::paths::test_home();
+        let mut a = App::new(Config::default(), Theme::load("dracula").unwrap());
+        let mut s = Session::from_url("ftps://me@h.example").unwrap();
+        s.name = "pinned".into();
+        // Refused by `Session::save`, so the save fails.
+        s.local_dir = Some("relative/dir".into());
+        a.pending_session = Some(s);
+        let attempt = a.connect_attempt;
+        a.handle_app_event(AppEvent::Connected {
+            attempt,
+            connected: crate::transport::Connected {
+                transport: Box::new(crate::transport::mock::MockTransport::new()),
+                new_cert_pin: Some(crate::transport::NewCertPin {
+                    sha256: "ab".repeat(32),
+                    save: true,
+                }),
+            },
+        });
+        assert!(matches!(
+            level_of(&a, "could not save the FTPS certificate pin"),
+            Some(LogLevel::Error)
+        ));
+        assert_eq!(
+            a.current_session.as_ref().unwrap().cert_sha256.as_deref(),
+            Some("ab".repeat(32).as_str()),
+            "held in memory for this connection"
+        );
     }
 
     // -- per-session themes ------------------------------------------------------
