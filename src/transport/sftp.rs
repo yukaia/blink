@@ -798,8 +798,28 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::Privat
         {
             return Ok(key);
         }
+        // russh decrypts an encrypted legacy-PEM ECDSA key and then parses
+        // it as RSA (`decode_pkcs5`, still so in 0.66.1), so it never loads,
+        // and its error is about ASN.1 tags. Say what does work.
+        if passphrase.is_some() && is_encrypted_pem_ec_key(&text) {
+            return Err(BlinkError::auth(format!(
+                "load key {path}: blink can't read an encrypted ECDSA key in the \
+                 legacy PEM format (BEGIN EC PRIVATE KEY). `ssh-keygen -p -f {path}` \
+                 rewrites it in the OpenSSH format, which loads, keeping a \
+                 passphrase ({e})",
+                path = path.display(),
+            )));
+        }
         Err(load_error(&e))
     })
+}
+
+/// Whether `text` is an ECDSA key in the legacy PEM format, encrypted.
+fn is_encrypted_pem_ec_key(text: &str) -> bool {
+    let mut lines = text.trim_start().lines();
+    // `lines` takes a CRLF ending off too.
+    lines.next() == Some("-----BEGIN EC PRIVATE KEY-----")
+        && lines.any(|l| l == "Proc-Type: 4,ENCRYPTED")
 }
 
 /// Whether `err`, from decoding the key `text`, means a passphrase is
@@ -1988,6 +2008,50 @@ mod key_passphrase_tests {
             let bits = rsa.public().key_size();
             assert!(bits >= 2048, "{name} is {bits}-bit");
         }
+    }
+
+    /// russh can't load this one (see `load_key`). Without a passphrase,
+    /// or with a wrong one, it asks, as for any encrypted key; with the
+    /// right one the error says what to do instead of naming ASN.1 tags.
+    #[test]
+    fn an_encrypted_pem_ecdsa_key_names_the_conversion() {
+        assert!(matches!(
+            load(ECDSA_PEM_KEY_ENCRYPTED, None),
+            Err(BlinkError::KeyNeedsPassphrase)
+        ));
+        assert!(matches!(
+            load(ECDSA_PEM_KEY_ENCRYPTED, Some("wrong")),
+            Err(BlinkError::KeyNeedsPassphrase)
+        ));
+        let err = load(ECDSA_PEM_KEY_ENCRYPTED, Some(TEST_PASSPHRASE))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ssh-keygen -p -f "), "{err}");
+        assert!(err.contains("legacy PEM format"), "{err}");
+    }
+
+    /// Only that format gets the hint: a plain PEM RSA key that fails for
+    /// another reason, and other keys, don't.
+    #[test]
+    fn only_encrypted_pem_ecdsa_keys_are_taken_for_that_format() {
+        assert!(is_encrypted_pem_ec_key(ECDSA_PEM_KEY_ENCRYPTED));
+        assert!(is_encrypted_pem_ec_key(
+            &ECDSA_PEM_KEY_ENCRYPTED.replace('\n', "\r\n")
+        ));
+        for key in [
+            RSA_PEM_KEY_ENCRYPTED,
+            RSA_PEM_KEY,
+            ECDSA_PKCS8_KEY_ENCRYPTED,
+            ECDSA_KEY,
+        ] {
+            assert!(!is_encrypted_pem_ec_key(key));
+        }
+        let plain_ec = ECDSA_PEM_KEY_ENCRYPTED.replace("Proc-Type: 4,ENCRYPTED\n", "");
+        assert!(!is_encrypted_pem_ec_key(&plain_ec));
+        let err = load("-----BEGIN EC PRIVATE KEY-----\ngarbage\n", Some("x"))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("ssh-keygen"), "{err}");
     }
 
     #[test]

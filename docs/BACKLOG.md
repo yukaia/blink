@@ -31,8 +31,10 @@ passphrase prompt. The same key in OpenSSH or PKCS#8 format loads fine,
 and `ssh-keygen -p -f <key>` converts it to OpenSSH. The unencrypted
 form of the same key loads. Upstream's bug, still there in russh 0.66.1
 (checked 2026-12-10: `decode_pkcs5` parses every decrypted key as RSA
-PKCS#1) and not yet reported. There's nothing for blink to do
-beyond, at most, naming the workaround in the error.
+PKCS#1) and not yet reported. blink's load error now names the
+workaround (`load_key`, pinned by `ECDSA_PEM_KEY_ENCRYPTED`); drop that,
+and the README's caveat under Connectivity, once a russh release loads
+the key. What's left is reporting it upstream.
 
 ## Remote names that aren't UTF-8
 

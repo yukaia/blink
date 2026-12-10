@@ -21,6 +21,12 @@
 //! ssh-keygen -t ecdsa -b 256 -m PKCS8 -N blink-test -f ecdsa_pkcs8_enc
 //! ```
 //!
+//! And one russh can't load at all, to pin what blink says about it:
+//!
+//! ```sh
+//! ssh-keygen -t ecdsa -b 256 -m PEM -N blink-test -f ecdsa_pem_enc
+//! ```
+//!
 //! And unencrypted keys in those two other formats, so the tests can show
 //! a plain key in any format is never taken for one that needs a
 //! passphrase:
@@ -185,4 +191,17 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtXO4eG8C89XSlwOZ
 RCGHhVvYafgC+4bkpiblKx++RnShRANCAARFLBGFrYcL/hbgCil26IhSW8DwIXvH
 84Xw8gFEsGmjQMMm5ks7V9yuEuZStsQiC1sWPRYk9ImQ0idcGnCfHHoO
 -----END PRIVATE KEY-----
+"#;
+
+/// ECDSA P-256 private key, legacy PEM (`EC PRIVATE KEY`), encrypted with
+/// [`TEST_PASSPHRASE`]. russh decrypts it and then parses it as RSA, so it
+/// never loads: see `load_key`.
+pub(super) const ECDSA_PEM_KEY_ENCRYPTED: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,2900B3272565A0B8836E0966727AD311
+
+ca2UBkyzDrQgPhBbTHwA+QBYLK8Zhz2V7DB2bdEs7HX5iXCd2zSlGeYaOVg7HXJx
+kowZ7gicHRb+6XDoSO+HZE44JYauNUxRWZlCc6YDPhtrbI+k28LCDkcAsYWzFCav
+feIXiAst2AFc5bWAifb7HCNRRBIwjANYvX7qzIk5sYY=
+-----END EC PRIVATE KEY-----
 "#;
