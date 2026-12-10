@@ -148,6 +148,16 @@ impl App {
         };
         let tx = self.app_event_tx.clone();
         let connection = self.connection;
+        let mode = self
+            .current_session
+            .as_ref()
+            .map_or(crate::session::UploadMode::Rename, |s| s.upload_mode());
+        let folders = self.upload_folders.clone();
+        // The folders uploaded into: the probe's, under `Auto`.
+        let targets: Vec<String> = roots
+            .iter()
+            .map(|(_, remote, _)| crate::transport::parent_remote(remote))
+            .collect();
         tokio::spawn(async move {
             // Phase 1: build the plan from local FS walks. Files become a
             // single Upload job; directories unfold into mkdirs + uploads.
@@ -191,6 +201,29 @@ impl App {
                     }]
                 };
                 plan.extend(chunk);
+            }
+
+            // Before anything is queued: find out how uploads into each
+            // target go in, and fail the batch where not even the probe
+            // could be stored. Subfolders take their target's answer.
+            if !plan.is_empty() {
+                let mut guard = t.lock().await;
+                for folder in &targets {
+                    match folders.decide(mode, folder, &mut **guard).await {
+                        Ok((_, Some(probe))) => {
+                            let _ = tx.send(AppEvent::UploadProbed { connection, probe });
+                        }
+                        Ok((_, None)) => {}
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::WalkFailed {
+                                connection,
+                                error: format!("can't upload into {folder}: {e}"),
+                                kind: CheckpointKind::Upload,
+                            });
+                            return;
+                        }
+                    }
+                }
             }
 
             // Phase 2: collect every destination directory mentioned by the
@@ -582,6 +615,71 @@ mod tests {
             &a,
             "planted.txt: it is a symlink owned by another user"
         ));
+    }
+
+    /// Start an upload of a file into `/r` on an anonymous FTP session
+    /// over `mock`: the events the walk sends, in order, handled, and the
+    /// app.
+    async fn anonymous_upload_walk(
+        mock: crate::transport::mock::MockTransport,
+    ) -> (Vec<&'static str>, App) {
+        let home = crate::paths::test_home();
+        std::fs::write(home.path().join("a.txt"), b"x").unwrap();
+        let mut a = app_on_main(0);
+        a.current_session = Some(crate::session::Session::from_url("ftp://h.example").unwrap());
+        a.local.path = home.path().display().to_string();
+        a.remote.path = "/r".into();
+        a.transport = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            Box::new(mock) as Box<dyn crate::transport::Transport>
+        )));
+        a.transfer_manager = Some(crate::transfer::TransferManager::new(1).0);
+        let mut rx = a.app_event_rx.take().unwrap();
+        a.start_uploads(vec![("a.txt".into(), false)]);
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the walk reports")
+                .unwrap();
+            let (name, last) = match &ev {
+                AppEvent::UploadProbed { .. } => ("probed", false),
+                AppEvent::WalkComplete { .. } => ("complete", true),
+                AppEvent::WalkFailed { .. } => ("failed", true),
+                _ => ("other", false),
+            };
+            seen.push(name);
+            a.handle_app_event(ev);
+            if last {
+                return (seen, a);
+            }
+        }
+    }
+
+    /// The folder uploaded into is probed before anything is queued, and
+    /// one refusing renames is named in the log.
+    #[tokio::test]
+    async fn an_anonymous_upload_walk_probes_its_folder_first() {
+        let mock = crate::transport::mock::MockTransport::new()
+            .with_file("/r/.keep", b"")
+            .refusing_renames();
+        let probes = mock.probes();
+        let (seen, a) = anonymous_upload_walk(mock).await;
+        assert_eq!(seen, ["probed", "complete"]);
+        assert_eq!(*probes.lock().unwrap(), ["/r"]);
+        assert!(logged(&a, "/r refuses renames"));
+    }
+
+    /// Where not even the probe can be stored, the batch fails before
+    /// anything is queued.
+    #[tokio::test]
+    async fn an_upload_walk_fails_where_the_probe_cant_be_stored() {
+        let mock = crate::transport::mock::MockTransport::new()
+            .with_file("/r/.keep", b"")
+            .refusing_stores();
+        let (seen, a) = anonymous_upload_walk(mock).await;
+        assert_eq!(seen, ["failed"]);
+        assert!(logged(&a, "can't upload into /r"));
+        assert_eq!(a.transfer_manager.as_ref().unwrap().snapshot().len(), 0);
     }
 
     fn downloads(paths: &[&str]) -> Vec<PlannedJob> {

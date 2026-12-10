@@ -198,6 +198,8 @@ impl App {
             theme: original.theme.clone(),
             accept_invalid_certs: form.accept_invalid_certs,
             cert_sha256,
+            // Not on the form: kept as the file had it.
+            upload_mode: original.upload_mode,
         };
 
         match updated.save() {
@@ -679,6 +681,7 @@ mod tests {
             theme: Some("nord".to_string()),
             accept_invalid_certs: true,
             cert_sha256: Some("ab".repeat(32)),
+            upload_mode: None,
         }
     }
 

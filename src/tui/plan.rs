@@ -715,6 +715,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for EmptyDirTree {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         async fn list(&mut self, _remote_path: &str) -> Result<transport::Listing> {
             Ok(transport::Listing::complete(
                 (0..self.fan_out)
@@ -802,6 +818,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for GatedTree {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         async fn list(&mut self, remote_path: &str) -> Result<transport::Listing> {
             if remote_path != "/quick" {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1066,6 +1098,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for FileList {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         async fn list(&mut self, _remote_path: &str) -> Result<transport::Listing> {
             Ok(transport::Listing {
                 entries: self
@@ -1397,6 +1445,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for FailingList {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         async fn list(&mut self, _: &str) -> Result<transport::Listing> {
             Err((self.err)())
         }

@@ -109,6 +109,36 @@ macro_rules! delegate_ftp_transport {
                 self.settle(result)
             }
 
+            async fn upload_direct(
+                &mut self,
+                local_path: &std::path::Path,
+                remote_path: &str,
+                progress: Option<
+                    tokio::sync::mpsc::UnboundedSender<$crate::transport::ProgressUpdate>,
+                >,
+            ) -> $crate::error::Result<()> {
+                self.begin_call().await?;
+                let result = $crate::transport::ftp_impl::ftp_upload_direct(
+                    &mut self.stream,
+                    local_path,
+                    remote_path,
+                    progress,
+                )
+                .await;
+                self.settle(result)
+            }
+
+            async fn probe_upload_folder(
+                &mut self,
+                dir: &str,
+            ) -> $crate::error::Result<$crate::transport::ProbeReport> {
+                self.begin_call().await?;
+                let result =
+                    $crate::transport::ftp_impl::ftp_probe_upload_folder(&mut self.stream, dir)
+                        .await;
+                self.settle(result)
+            }
+
             async fn rename(&mut self, from: &str, to: &str) -> $crate::error::Result<()> {
                 // RNTO replaces an existing target where the server permits
                 // overwriting (vsftpd does), but a plain rename is one the
@@ -798,7 +828,6 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
 ) -> Result<()> {
     // Guards `part` too: it is `remote_path` plus a literal suffix.
     check_ftp_path("stor", remote_path)?;
-    let (mut local, total) = super::open_upload_source(local_path).await?;
 
     // Stream into the remote partial (`remote_part_path`) and rename onto
     // the final name only on success, so an interrupted upload never leaves
@@ -807,8 +836,35 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
     // channel's state is uncertain, so we don't risk further commands to
     // clean it up.
     let part = super::remote_part_path(remote_path);
+    ftp_store(stream, local_path, &part, remote_path, progress).await?;
+    ftp_rename_into_place(stream, &part, remote_path).await
+}
 
-    let mut writer = timed_ftp("stor", &part, stream.put_with_stream(&part)).await?;
+/// Upload `local_path` straight to `remote_path`, for a folder that
+/// refuses renames: see [`crate::session::UploadMode::Direct`]. An
+/// interrupted upload leaves a truncated file under the name.
+pub async fn ftp_upload_direct<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    local_path: &Path,
+    remote_path: &str,
+    progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+) -> Result<()> {
+    check_ftp_path("stor", remote_path)?;
+    ftp_store(stream, local_path, remote_path, remote_path, progress).await
+}
+
+/// Store `local_path` at `store_to` and check the server kept all of it.
+/// `remote_path` is the upload's own name, for its errors.
+async fn ftp_store<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    local_path: &Path,
+    store_to: &str,
+    remote_path: &str,
+    progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+) -> Result<()> {
+    let (mut local, total) = super::open_upload_source(local_path).await?;
+    let part = store_to;
+    let mut writer = timed_ftp("stor", part, stream.put_with_stream(part)).await?;
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut done: u64 = 0;
@@ -819,7 +875,7 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
         }
         // Idle deadline: a server that stops reading fills the socket
         // buffers, and the write then waits for as long as it keeps quiet.
-        data_io("write", &part, writer.write_all(&buf[..n])).await?;
+        data_io("write", part, writer.write_all(&buf[..n])).await?;
         done += n as u64;
         if let Some(tx) = &progress {
             let _ = tx.send(ProgressUpdate {
@@ -828,23 +884,33 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
             });
         }
     }
-    data_io("flush", &part, writer.flush()).await?;
+    data_io("flush", part, writer.flush()).await?;
     // As in `ftp_download`: early returns above drop `writer` unfinished,
     // which is safe because a failed job's connection is never reused.
-    timed_ftp("finalize put", &part, writer.finish()).await?;
+    timed_ftp("finalize put", part, writer.finish()).await?;
 
     // `226` says the server took the transfer, not that it stored all of
     // it (a quota cut, a truncating proxy). Where SIZE answers, it must
     // match, as a download's must; the partial is left for the next
     // attempt to overwrite.
-    if let Some(stored) = optional_reply("size", &part, stream.size(&part)).await?
+    if let Some(stored) = optional_reply("size", part, stream.size(part)).await?
         && stored as u64 != done
     {
         return Err(BlinkError::transport(format!(
             "stor {remote_path}: sent {done} bytes, but the server stored {stored}"
         )));
     }
+    Ok(())
+}
 
+/// Move the fully-stored `part` onto `remote_path`, making room for it
+/// when a file is in the way.
+async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    part: &str,
+    remote_path: &str,
+) -> Result<()> {
+    let part = part.to_string();
     // Move the fully-stored `.blink-part` onto the final name. Whether RNTO
     // replaces an existing target is server-dependent: try the rename
     // first, and when it's refused, make room and retry once.
@@ -917,6 +983,51 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
             })
         }
     }
+}
+
+/// What a probe file holds: what it is, for whoever finds one left behind.
+const PROBE_BODY: &[u8] =
+    b"blink upload probe: a test of whether this folder allows renames. Safe to delete.\n";
+
+/// Find out whether uploads into `dir` can be renamed into place: store a
+/// probe file as a partial, rename it, remove it. See
+/// [`super::Transport::probe_upload_folder`].
+///
+/// FTP has no command that asks whether a rename would be allowed, so the
+/// only test is one. In a folder that refuses renames it usually refuses
+/// deletes too, and the probe is then left there: its name is reported, and
+/// it says what it is.
+pub async fn ftp_probe_upload_folder<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    dir: &str,
+) -> Result<super::ProbeReport> {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    // Random, so two blinks probing one folder don't meet.
+    let tag = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let name = format!(".blink-probe-{:08x}", tag as u32);
+    let target = super::join_remote(dir, &name)
+        .ok_or_else(|| BlinkError::transport(format!("probe {dir}: not a folder path")))?;
+    check_ftp_path("stor", &target)?;
+    let part = super::remote_part_path(&target);
+
+    let mut writer = timed_ftp("stor", &part, stream.put_with_stream(&part)).await?;
+    data_io("write", &part, writer.write_all(PROBE_BODY)).await?;
+    data_io("flush", &part, writer.flush()).await?;
+    timed_ftp("finalize put", &part, writer.finish()).await?;
+
+    let (outcome, left) = match ftp_rename(stream, &part, &target).await {
+        Ok(()) => (super::UploadProbe::Renames, target),
+        Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+        Err(_) => (super::UploadProbe::RefusesRenames, part),
+    };
+    let stranded = match timed_ftp("dele", &left, stream.rm(&left)).await {
+        Ok(()) => None,
+        Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+        Err(_) => Some(left),
+    };
+    Ok(super::ProbeReport { outcome, stranded })
 }
 
 /// RNFR `from`, RNTO `to`, under the op deadline.
@@ -1340,6 +1451,10 @@ mod integration {
         /// Refuse every RNTO of a `.blink-part` file: a server on which an
         /// upload can be stored but never renamed into place.
         pub refuse_part_rnto: bool,
+        /// Refuse every RNTO, as an anonymous "incoming" folder does.
+        pub refuse_rnto: bool,
+        /// Refuse every STOR with `553`: a folder this login can't write to.
+        pub refuse_stor: bool,
         /// Answer SIZE with this instead of the stored file's length.
         pub report_size: Option<u64>,
         /// Answer REST with `350` but send RETR from byte 0 regardless: a
@@ -1444,6 +1559,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         }
     }
 
@@ -1739,6 +1855,9 @@ mod integration {
                     }
                     w.write_all(b"226 transfer complete\r\n").await?;
                 }
+                "STOR" if faults.refuse_stor => {
+                    w.write_all(b"553 Could not create file\r\n").await?;
+                }
                 "STOR" | "APPE" => {
                     let Some(data_listener) = pasv.take() else {
                         w.write_all(b"425 use PASV first\r\n").await?;
@@ -1781,6 +1900,7 @@ mod integration {
                     // No server renames onto a folder.
                     let onto_folder = files.contains_key(&format!("{arg}/"));
                     if onto_folder
+                        || faults.refuse_rnto
                         || (faults.refuse_rnto_onto_existing && files.contains_key(&arg))
                         || (faults.refuse_part_rnto && rename_from.ends_with(".blink-part"))
                     {
@@ -2033,6 +2153,144 @@ mod integration {
 
         let files = store.lock().await;
         assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&payload[..]));
+    }
+
+    // -- upload modes -----------------------------------------------------
+
+    /// Probe `/in` on a server with `faults`: the report, and the files
+    /// left on the server.
+    async fn probe_with(
+        faults: Faults,
+    ) -> (
+        crate::error::Result<super::super::ProbeReport>,
+        HashMap<String, Vec<u8>>,
+    ) {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store.lock().await.insert("/in/".to_string(), Vec::new());
+        let (port, _c, _log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        let report = transport.probe_upload_folder("/in").await;
+        let mut files = store.lock().await.clone();
+        files.remove("/in/");
+        (report, files)
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_renames_is_probed_and_left_clean() {
+        let (report, files) = probe_with(Faults::default()).await;
+        assert_eq!(
+            report.unwrap(),
+            super::super::ProbeReport {
+                outcome: super::super::UploadProbe::Renames,
+                stranded: None,
+            }
+        );
+        assert!(files.is_empty(), "the probe is removed: {:?}", files.keys());
+    }
+
+    /// An "incoming" folder: the probe is stored but neither renamed nor
+    /// removed. It is reported, and says what it is.
+    #[tokio::test]
+    async fn a_folder_that_refuses_renames_and_deletes_strands_the_probe() {
+        let (report, files) = probe_with(Faults {
+            refuse_rnto: true,
+            deny_dele: true,
+            ..Faults::default()
+        })
+        .await;
+        let report = report.unwrap();
+        assert_eq!(report.outcome, super::super::UploadProbe::RefusesRenames);
+        let stranded = report.stranded.expect("named");
+        assert!(stranded.starts_with("/in/.blink-probe-"), "{stranded}");
+        assert!(stranded.ends_with(".blink-part"), "{stranded}");
+        assert_eq!(files.len(), 1, "{:?}", files.keys());
+        assert_eq!(
+            files.get(&stranded).map(Vec::as_slice),
+            Some(super::super::ftp_impl::PROBE_BODY)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_refuses_renames_but_deletes_is_left_clean() {
+        let (report, files) = probe_with(Faults {
+            refuse_rnto: true,
+            ..Faults::default()
+        })
+        .await;
+        let report = report.unwrap();
+        assert_eq!(report.outcome, super::super::UploadProbe::RefusesRenames);
+        assert_eq!(report.stranded, None);
+        assert!(files.is_empty(), "{:?}", files.keys());
+    }
+
+    /// Where not even the probe can be stored, nothing can be uploaded.
+    #[tokio::test]
+    async fn a_folder_that_refuses_uploads_fails_the_probe() {
+        let (report, files) = probe_with(Faults {
+            refuse_stor: true,
+            ..Faults::default()
+        })
+        .await;
+        assert!(report.is_err());
+        assert!(files.is_empty(), "{:?}", files.keys());
+    }
+
+    /// A direct upload lands under its own name, on a server that would
+    /// refuse a partial's rename.
+    #[tokio::test]
+    async fn a_direct_upload_goes_straight_to_its_name() {
+        let dir = tempdir_for_test("direct");
+        let local = dir.join("up.bin");
+        std::fs::write(&local, b"payload").unwrap();
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let (port, _c, _log) = start_server(
+            Arc::clone(&store),
+            Faults {
+                refuse_rnto: true,
+                ..Faults::default()
+            },
+        )
+        .await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        transport
+            .upload_direct(&local, "/up.bin", None)
+            .await
+            .expect("no rename needed");
+        let files = store.lock().await;
+        assert_eq!(
+            files.get("/up.bin").map(Vec::as_slice),
+            Some(&b"payload"[..])
+        );
+        assert_eq!(files.len(), 1, "{:?}", files.keys());
+    }
+
+    /// The stored size is checked as for an upload by rename.
+    #[tokio::test]
+    async fn a_direct_upload_the_server_cut_short_fails() {
+        let dir = tempdir_for_test("direct-short");
+        let local = dir.join("up.bin");
+        std::fs::write(&local, b"payload").unwrap();
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let (port, _c, _log) = start_server(
+            Arc::clone(&store),
+            Faults {
+                truncate_stor: Some(3),
+                ..Faults::default()
+            },
+        )
+        .await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        let err = transport
+            .upload_direct(&local, "/up.bin", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("server stored 3"), "{err}");
     }
 
     /// Upload `new` over a stored `/up.bin` holding `old`, on a server with

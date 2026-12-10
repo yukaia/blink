@@ -966,6 +966,25 @@ pub(crate) async fn within_deadline_excluding_waits<F: std::future::Future>(
     }
 }
 
+/// Whether a folder lets an upload be renamed into place. See
+/// [`Transport::probe_upload_folder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadProbe {
+    /// The probe was stored and renamed: upload by rename.
+    Renames,
+    /// Stored, but the rename was refused: upload straight to the name.
+    RefusesRenames,
+}
+
+/// What [`Transport::probe_upload_folder`] found, and the probe file it
+/// couldn't remove, if any: a folder that refuses renames usually refuses
+/// deletes too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub outcome: UploadProbe,
+    pub stranded: Option<String>,
+}
+
 /// What every protocol implementation must provide.
 ///
 /// No method has a default body. One that did would need adding to the
@@ -997,6 +1016,24 @@ pub trait Transport: Send + Sync {
         remote_path: &str,
         progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
     ) -> Result<()>;
+
+    /// Upload `local_path` straight to `remote_path`: no partial, no
+    /// rename, so an interrupted upload leaves a truncated file there. For
+    /// folders that refuse renames; see [`crate::session::UploadMode`].
+    /// FTP and FTPS only: the others refuse.
+    async fn upload_direct(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    ) -> Result<()>;
+
+    /// Find out whether an upload into `dir` can be renamed into place: a
+    /// small probe file is stored there, renamed, and removed. An error is
+    /// one the probe couldn't even be stored for: nothing can be uploaded
+    /// there. FTP and FTPS; the others answer [`UploadProbe::Renames`]
+    /// without asking the server, as their uploads always rename.
+    async fn probe_upload_folder(&mut self, dir: &str) -> Result<ProbeReport>;
 
     /// Rename / move on the remote side.
     async fn rename(&mut self, from: &str, to: &str) -> Result<()>;
@@ -1172,12 +1209,23 @@ pub(crate) mod mock {
 
     use crate::error::Result;
     use crate::session::Protocol;
-    use crate::transport::{EntryKind, ProgressUpdate, RemoteEntry, Transport};
+    use crate::transport::{
+        EntryKind, ProbeReport, ProgressUpdate, RemoteEntry, Transport, UploadProbe,
+    };
 
     #[derive(Debug, Clone)]
     pub struct MockTransport {
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         dirs: Arc<Mutex<Vec<String>>>,
+        /// A server whose folders take uploads but refuse renames: a probe
+        /// says so, and an upload by rename fails.
+        refuses_renames: bool,
+        /// A folder this login can't store into: a probe fails.
+        refuses_stores: bool,
+        /// The folders probed, in order.
+        probes: Arc<Mutex<Vec<String>>>,
+        /// The paths uploaded with `upload_direct`, in order.
+        direct_uploads: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockTransport {
@@ -1186,7 +1234,37 @@ pub(crate) mod mock {
             Self {
                 files: Arc::new(Mutex::new(HashMap::new())),
                 dirs: Arc::new(Mutex::new(vec!["/".to_string()])),
+                refuses_renames: false,
+                refuses_stores: false,
+                probes: Arc::default(),
+                direct_uploads: Arc::default(),
             }
+        }
+
+        /// See `refuses_renames`.
+        #[allow(dead_code)]
+        pub fn refusing_renames(mut self) -> Self {
+            self.refuses_renames = true;
+            self
+        }
+
+        /// See `refuses_stores`.
+        #[allow(dead_code)]
+        pub fn refusing_stores(mut self) -> Self {
+            self.refuses_stores = true;
+            self
+        }
+
+        /// The folders probed so far, shared.
+        #[allow(dead_code)]
+        pub fn probes(&self) -> Arc<Mutex<Vec<String>>> {
+            Arc::clone(&self.probes)
+        }
+
+        /// The paths uploaded directly so far, shared.
+        #[allow(dead_code)]
+        pub fn direct_uploads(&self) -> Arc<Mutex<Vec<String>>> {
+            Arc::clone(&self.direct_uploads)
         }
 
         /// The files this mock serves, shared, to seed or inspect.
@@ -1307,12 +1385,52 @@ pub(crate) mod mock {
             remote_path: &str,
             _progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
         ) -> Result<()> {
+            if self.refuses_renames {
+                return Err(crate::error::BlinkError::permission(format!(
+                    "rename refused for {remote_path}"
+                )));
+            }
             let data = tokio::fs::read(local_path).await?;
             self.files
                 .lock()
                 .unwrap()
                 .insert(remote_path.to_string(), data);
             Ok(())
+        }
+
+        async fn upload_direct(
+            &mut self,
+            local_path: &Path,
+            remote_path: &str,
+            _progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+        ) -> Result<()> {
+            let data = tokio::fs::read(local_path).await?;
+            self.files
+                .lock()
+                .unwrap()
+                .insert(remote_path.to_string(), data);
+            self.direct_uploads
+                .lock()
+                .unwrap()
+                .push(remote_path.to_string());
+            Ok(())
+        }
+
+        async fn probe_upload_folder(&mut self, dir: &str) -> Result<ProbeReport> {
+            self.probes.lock().unwrap().push(dir.to_string());
+            if self.refuses_stores {
+                return Err(crate::error::BlinkError::permission(
+                    "553 Could not create file",
+                ));
+            }
+            Ok(ProbeReport {
+                outcome: if self.refuses_renames {
+                    UploadProbe::RefusesRenames
+                } else {
+                    UploadProbe::Renames
+                },
+                stranded: None,
+            })
         }
 
         async fn rename(&mut self, from: &str, to: &str) -> Result<()> {

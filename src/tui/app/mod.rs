@@ -285,6 +285,10 @@ pub struct App {
     /// has is refused; saving under this session's own name updates it.
     current_session_saved: bool,
     pub transport: Option<SharedTransport>,
+    /// The folders this connection's uploads have probed, shared with its
+    /// dispatcher: replaced at each connect, so a folder is probed afresh
+    /// on a new connection (its permissions may have changed).
+    upload_folders: crate::transfer::UploadFolders,
     pub local: PaneState,
     /// The directory the local pane's rows were listed from. A refresh of
     /// that same directory keeps the rows up while it lists, as the remote
@@ -513,6 +517,7 @@ impl App {
             current_session: None,
             current_session_saved: false,
             transport: None,
+            upload_folders: Default::default(),
             local,
             local_listed: String::new(),
             remote: PaneState::empty(),
@@ -4322,6 +4327,49 @@ mod tests {
     /// Discarding an upload checkpoint says how many partials it removed
     /// from the server, and names each it couldn't; none removed is not
     /// news.
+    /// A folder refusing renames is named, and so is a probe file left
+    /// behind; a folder that renames says nothing; a report from an
+    /// earlier connection is dropped.
+    #[test]
+    fn upload_probes_are_reported_for_this_connection_only() {
+        use crate::transport::{ProbeReport, UploadProbe};
+        let probed =
+            |connection, folder: &str, outcome, stranded: Option<&str>| AppEvent::UploadProbed {
+                connection,
+                probe: crate::transfer::NewProbe {
+                    folder: folder.into(),
+                    report: ProbeReport {
+                        outcome,
+                        stranded: stranded.map(Into::into),
+                    },
+                },
+            };
+        let mut a = app_on_main(0);
+        let before = a.log.len();
+        a.handle_app_event(probed(a.connection, "/pub", UploadProbe::Renames, None));
+        assert_eq!(a.log.len(), before, "nothing to say");
+
+        a.handle_app_event(probed(
+            a.connection + 1,
+            "/old",
+            UploadProbe::RefusesRenames,
+            Some("/old/.blink-probe-1.blink-part"),
+        ));
+        assert_eq!(a.log.len(), before, "another connection's");
+
+        a.handle_app_event(probed(
+            a.connection,
+            "/in",
+            UploadProbe::RefusesRenames,
+            Some("/in/.blink-probe-2.blink-part"),
+        ));
+        assert!(logged(&a, "/in refuses renames"));
+        assert!(logged(
+            &a,
+            "couldn't remove the upload probe /in/.blink-probe-2.blink-part"
+        ));
+    }
+
     #[test]
     fn removing_partial_uploads_reports_what_was_and_wasnt_removed() {
         let mut a = app_on_main(0);
@@ -5127,6 +5175,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for CountingTransport {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         fn protocol(&self) -> crate::session::Protocol {
             crate::session::Protocol::Sftp
         }

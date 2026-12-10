@@ -119,6 +119,26 @@ macro_rules! delegate_inner_transport {
                 self.inner.upload(local_path, remote_path, progress).await
             }
 
+            async fn upload_direct(
+                &mut self,
+                local_path: &std::path::Path,
+                remote_path: &str,
+                progress: Option<
+                    tokio::sync::mpsc::UnboundedSender<$crate::transport::ProgressUpdate>,
+                >,
+            ) -> $crate::error::Result<()> {
+                self.inner
+                    .upload_direct(local_path, remote_path, progress)
+                    .await
+            }
+
+            async fn probe_upload_folder(
+                &mut self,
+                dir: &str,
+            ) -> $crate::error::Result<$crate::transport::ProbeReport> {
+                self.inner.probe_upload_folder(dir).await
+            }
+
             async fn rename(&mut self, from: &str, to: &str) -> $crate::error::Result<()> {
                 self.inner.rename(from, to).await
             }

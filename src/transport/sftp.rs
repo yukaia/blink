@@ -1731,6 +1731,26 @@ impl Transport for SftpTransport {
         }
     }
 
+    /// SFTP always uploads by rename: its servers allow one wherever they
+    /// allow the upload, and `upload_mode` is an FTP setting.
+    async fn upload_direct(
+        &mut self,
+        _local_path: &Path,
+        remote_path: &str,
+        _progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    ) -> Result<()> {
+        Err(BlinkError::transport(format!(
+            "upload {remote_path}: direct uploads are for FTP and FTPS only"
+        )))
+    }
+
+    async fn probe_upload_folder(&mut self, _dir: &str) -> Result<super::ProbeReport> {
+        Ok(super::ProbeReport {
+            outcome: super::UploadProbe::Renames,
+            stranded: None,
+        })
+    }
+
     async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         // The mapper takes a single `path` for its message; combine
         // from→to so the user can see both endpoints. NotFound /
@@ -3031,6 +3051,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         }
     }
 
@@ -3177,6 +3198,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -3384,6 +3406,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -3434,6 +3457,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -4881,6 +4905,7 @@ mod integration {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         };
 
         let dir = std::env::temp_dir().join(format!("blink-disp-{port}"));
@@ -4907,6 +4932,7 @@ mod integration {
             Some(zeroize::Zeroizing::new("pw".to_string())),
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Default::default(),
         );
 
         // Drive both event streams: answer host-key prompts (the ephemeral

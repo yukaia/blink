@@ -152,6 +152,22 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
   shortened in the partial's name only; the hash still tells it apart. The
   final name appears only by rename once the transfer is complete; see
   [Config and session file safety](#config-and-session-file-safety).
+- **FTP folders that refuse renames.** Anonymous "incoming" folders often
+  take uploads but refuse renames and deletes, so an upload by rename
+  would fail at the end. A session's `[transfer] upload_mode` says what
+  to do: `rename` (the default for a named login) always uploads by
+  rename; `direct` stores straight to the final name; `auto` (the default
+  for an anonymous login) tests the folder an upload batch goes into
+  first, storing a small `.blink-probe-<hex>` file, renaming it and
+  removing it, and uploads directly where the rename is refused. Its
+  subfolders are taken to behave the same, and aren't tested. Each folder
+  is tested once per connection; a resumed batch tests its folder when its
+  first upload starts. Where even the test file can't be stored, the
+  batch fails before anything is queued. A folder that refuses renames
+  usually refuses deletes too, so the test file stays there; the log
+  names it, and it says what it is. A direct upload that is interrupted
+  leaves a truncated file under the final name. SFTP and SCP always
+  upload by rename.
 - **Download resume is provenance-checked.** A partial download records
   bytes, not which remote file they came from, so blink writes a
   `<name>.<hash>.blink-part.meta` sidecar alongside it naming the server
@@ -566,6 +582,9 @@ key_path = /home/me/.ssh/id_ed25519
 [transfer]
 ; optional override
 parallel_downloads = 4
+; FTP/FTPS only: auto | rename | direct. Without it, auto for an
+; anonymous login and rename otherwise (see Transfers)
+upload_mode = auto
 
 [appearance]
 ; optional override; `t` while connected to this session saves here
@@ -1060,7 +1079,9 @@ declaring huge dimensions is still rejected.
   moved aside to `<remote>.<hash>.blink-old`, the rename retried, and the
   old file removed once it lands, or moved back if it doesn't — that
   window can expose "old file at `.blink-old`, new file still at
-  `.blink-part`", but never a truncated file under the final name. An
+  `.blink-part`", but never a truncated file under the final name (except
+  for an FTP upload made directly, by `upload_mode`; see
+  [Transfers](#transfers)). An
   upload interrupted by a hard kill or dropped connection
   can leave a stale `<remote>.<hash>.blink-part` behind; re-running the upload
   removes it and creates a fresh one. Over SFTP the partial is created

@@ -103,6 +103,16 @@ impl Drop for Dispatcher {
     }
 }
 
+/// What a worker needs to decide how an upload is put in place: the
+/// connection's record of probed folders, and the connection it belongs
+/// to, which a probe's report is tagged with. See
+/// [`crate::transfer::UploadFolders`].
+#[derive(Clone, Default)]
+pub struct Probing {
+    pub folders: crate::transfer::UploadFolders,
+    pub connection: u64,
+}
+
 impl Dispatcher {
     /// Spawn a dispatcher that runs in the background until [`Self::shutdown`] is
     /// called.
@@ -123,14 +133,26 @@ impl Dispatcher {
     /// user accepted with "trust once" is deliberately not written to
     /// known_hosts, so without the shared store every worker connection
     /// would find it unknown and raise its own prompt mid-transfer.
+    ///
+    /// `probing` must be the record the App's upload walks use, so a
+    /// folder the walk probed isn't probed again here.
     pub fn spawn(
         manager: TransferManager,
         session: Session,
         password: Option<zeroize::Zeroizing<String>>,
         app_event_tx: mpsc::UnboundedSender<crate::tui::event::AppEvent>,
         trust: crate::known_hosts::SessionTrust,
+        probing: Probing,
     ) -> Self {
-        Self::spawn_with_pool(manager, session, password, app_event_tx, trust, Pool::new())
+        Self::spawn_with_pool(
+            manager,
+            session,
+            password,
+            app_event_tx,
+            trust,
+            probing,
+            Pool::new(),
+        )
     }
 
     /// [`Self::spawn`] with the connection pool given, so a test can seed it
@@ -141,6 +163,7 @@ impl Dispatcher {
         password: Option<zeroize::Zeroizing<String>>,
         app_event_tx: mpsc::UnboundedSender<crate::tui::event::AppEvent>,
         trust: crate::known_hosts::SessionTrust,
+        probing: Probing,
         pool: Pool,
     ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -152,6 +175,7 @@ impl Dispatcher {
             Arc::clone(&shutdown),
             app_event_tx,
             trust,
+            probing,
             Arc::new(pool),
         ));
         Self {
@@ -247,6 +271,7 @@ impl Pool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     manager: TransferManager,
     session: Session,
@@ -254,6 +279,7 @@ async fn run_loop(
     shutdown: Arc<AtomicBool>,
     app_event_tx: mpsc::UnboundedSender<crate::tui::event::AppEvent>,
     trust: crate::known_hosts::SessionTrust,
+    probing: Probing,
     pool: Arc<Pool>,
 ) {
     let active = Arc::new(AtomicU8::new(0));
@@ -307,6 +333,7 @@ async fn run_loop(
         let tx_w = app_event_tx.clone();
         let pool_w = Arc::clone(&pool);
         let trust_w = trust.clone();
+        let probing_w = probing.clone();
 
         // The worker must not reach its completion path before its abort
         // handle is registered. If it did, `deregister_active` would report
@@ -330,7 +357,7 @@ async fn run_loop(
             // finished, and resume refused as "still in flight".
             let manager_p = manager_w.clone();
             let ran = std::panic::AssertUnwindSafe(run_one(
-                manager_w, session_w, password_w, tx_w, pool_w, trust_w, job,
+                manager_w, session_w, password_w, tx_w, pool_w, trust_w, probing_w, job,
             ))
             .catch_unwind()
             .await;
@@ -395,12 +422,22 @@ async fn connect(
     Ok(connected.transport)
 }
 
+/// How a job's upload is put in place, and who hears about a probe.
+struct UploadPolicy<'a> {
+    mode: crate::session::UploadMode,
+    probing: &'a Probing,
+    app_event_tx: &'a mpsc::UnboundedSender<crate::tui::event::AppEvent>,
+}
+
 /// Run `job` against `transport`. Download / upload get a clone of the
-/// progress sender; mkdir has no progress to report.
+/// progress sender; mkdir has no progress to report. An upload goes by
+/// rename or straight to its name as `uploads` decides, probing its folder
+/// first if the session's mode asks and no probe covers it yet.
 async fn run_job(
     transport: &mut dyn Transport,
     job: &TransferJob,
     progress: &mpsc::UnboundedSender<ProgressUpdate>,
+    uploads: &UploadPolicy<'_>,
 ) -> crate::error::Result<()> {
     match job.direction {
         Direction::Download => {
@@ -409,9 +446,29 @@ async fn run_job(
                 .await
         }
         Direction::Upload => {
-            transport
-                .upload(&job.local_path, &job.remote_path, Some(progress.clone()))
-                .await
+            let folder = crate::transport::parent_remote(&job.remote_path);
+            let (direct, probed) = uploads
+                .probing
+                .folders
+                .decide(uploads.mode, &folder, transport)
+                .await?;
+            if let Some(probe) = probed {
+                let _ = uploads
+                    .app_event_tx
+                    .send(crate::tui::event::AppEvent::UploadProbed {
+                        connection: uploads.probing.connection,
+                        probe,
+                    });
+            }
+            if direct {
+                transport
+                    .upload_direct(&job.local_path, &job.remote_path, Some(progress.clone()))
+                    .await
+            } else {
+                transport
+                    .upload(&job.local_path, &job.remote_path, Some(progress.clone()))
+                    .await
+            }
         }
         Direction::CreateDir => transport.mkdir(&job.remote_path).await,
     }
@@ -427,9 +484,15 @@ async fn run_one(
     app_event_tx: mpsc::UnboundedSender<crate::tui::event::AppEvent>,
     pool: Arc<Pool>,
     trust: crate::known_hosts::SessionTrust,
+    probing: Probing,
     job: TransferJob,
 ) {
     let id = job.id;
+    let uploads = UploadPolicy {
+        mode: session.upload_mode(),
+        probing: &probing,
+        app_event_tx: &app_event_tx,
+    };
 
     // Progress channel: the transport pushes raw byte counts; this task
     // smooths them into bytes-per-second and forwards to the manager (which
@@ -471,7 +534,7 @@ async fn run_one(
             None => connect(&session, pw, &app_event_tx, &trust).await?,
         };
 
-        let mut outcome = run_job(transport.as_mut(), &job, &prog_tx).await;
+        let mut outcome = run_job(transport.as_mut(), &job, &prog_tx, &uploads).await;
 
         // A lost connection gets one more try on a fresh one, whether it
         // came from the pool (a server idle timeout can reap a parked one)
@@ -482,7 +545,7 @@ async fn run_one(
         if matches!(outcome, Err(BlinkError::Disconnected(_))) {
             drop(transport); // dead; Drop tears down the socket
             transport = connect(&session, pw, &app_event_tx, &trust).await?;
-            outcome = run_job(transport.as_mut(), &job, &prog_tx).await;
+            outcome = run_job(transport.as_mut(), &job, &prog_tx, &uploads).await;
         }
 
         match outcome {
@@ -650,6 +713,7 @@ mod tests {
             theme: None,
             accept_invalid_certs: false,
             cert_sha256: None,
+            upload_mode: None,
         }
     }
 
@@ -674,6 +738,7 @@ mod tests {
             None,
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
         );
 
         drop(manager); // the App's copy
@@ -706,6 +771,7 @@ mod tests {
             None,
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
             pool,
         );
         let ids: Vec<u64> = (0..20)
@@ -741,6 +807,7 @@ mod tests {
             None,
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
         );
 
         dispatcher.shutdown().await;
@@ -759,6 +826,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for PanickingTransport {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         fn protocol(&self) -> crate::session::Protocol {
             crate::session::Protocol::Sftp
         }
@@ -828,6 +911,7 @@ mod tests {
             None,
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
             pool,
         );
         let first = manager.enqueue_mkdir("/a".into()).unwrap();
@@ -883,6 +967,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Transport for Scripted {
+        async fn upload_direct(
+            &mut self,
+            _: &std::path::Path,
+            _: &str,
+            _: Option<tokio::sync::mpsc::UnboundedSender<crate::transport::ProgressUpdate>>,
+        ) -> crate::error::Result<()> {
+            unreachable!("not used by these tests")
+        }
+
+        async fn probe_upload_folder(
+            &mut self,
+            _: &str,
+        ) -> crate::error::Result<crate::transport::ProbeReport> {
+            unreachable!("not used by these tests")
+        }
+
         fn protocol(&self) -> crate::session::Protocol {
             crate::session::Protocol::Ftp
         }
@@ -953,8 +1053,137 @@ mod tests {
             None,
             ev_tx,
             crate::known_hosts::SessionTrust::new(),
+            Probing::default(),
             pool,
         )
+    }
+
+    // -- upload modes -----------------------------------------------------
+
+    /// Run one upload of `name` into `/in/sub` on a pooled mock, for an
+    /// anonymous FTP session (`auto`) with `probing`: the job's final
+    /// state, the folders probed, the direct uploads, and the probes
+    /// reported.
+    async fn upload_on(
+        mock: crate::transport::mock::MockTransport,
+        probing: Probing,
+        name: &str,
+    ) -> (TransferState, Vec<String>, Vec<String>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("blink-disp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("a.bin");
+        std::fs::write(&local, b"data").unwrap();
+
+        let probes = mock.probes();
+        let direct = mock.direct_uploads();
+        let (manager, _rx) = TransferManager::new(1);
+        let pool = Pool::new();
+        pool.put(Box::new(mock), 1);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let session = Session {
+            protocol: crate::session::Protocol::Ftp,
+            username: String::new(),
+            ..idle_session()
+        };
+        let dispatcher = Dispatcher::spawn_with_pool(
+            manager.clone(),
+            session,
+            None,
+            ev_tx,
+            crate::known_hosts::SessionTrust::new(),
+            probing,
+            pool,
+        );
+        let id = manager
+            .enqueue_upload(local, "/in/sub/a.bin".into())
+            .unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = manager.job(id).unwrap().state;
+                if matches!(state, TransferState::Complete | TransferState::Failed(_)) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the job ends");
+        dispatcher.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut reported = Vec::new();
+        while let Ok(event) = ev_rx.try_recv() {
+            if let crate::tui::event::AppEvent::UploadProbed { connection, probe } = event {
+                assert_eq!(connection, 7);
+                reported.push(probe.folder);
+            }
+        }
+        let probes = probes.lock().unwrap().clone();
+        let direct = direct.lock().unwrap().clone();
+        (state, probes, direct, reported)
+    }
+
+    /// A resumed batch: nothing probed its folder, so the worker does,
+    /// says so, and uploads straight to the name where renames are refused.
+    #[tokio::test]
+    async fn a_worker_probes_an_unprobed_folder_and_uploads_directly() {
+        let probing = Probing {
+            connection: 7,
+            ..Probing::default()
+        };
+        let (state, probes, direct, reported) = upload_on(
+            crate::transport::mock::MockTransport::new().refusing_renames(),
+            probing,
+            "probe",
+        )
+        .await;
+        assert_eq!(state, TransferState::Complete);
+        assert_eq!(probes, ["/in/sub"]);
+        assert_eq!(direct, ["/in/sub/a.bin"]);
+        assert_eq!(reported, ["/in/sub"]);
+    }
+
+    /// A folder the walk probed answers for its subfolders: no probe here.
+    #[tokio::test]
+    async fn a_worker_takes_the_walks_answer_for_a_subfolder() {
+        let probing = Probing {
+            connection: 7,
+            ..Probing::default()
+        };
+        let mut walker = crate::transport::mock::MockTransport::new().refusing_renames();
+        probing
+            .folders
+            .decide(crate::session::UploadMode::Auto, "/in", &mut walker)
+            .await
+            .unwrap();
+        let (state, probes, direct, reported) = upload_on(
+            crate::transport::mock::MockTransport::new().refusing_renames(),
+            probing,
+            "inherit",
+        )
+        .await;
+        assert_eq!(state, TransferState::Complete);
+        assert!(probes.is_empty(), "{probes:?}");
+        assert_eq!(direct, ["/in/sub/a.bin"]);
+        assert!(reported.is_empty());
+    }
+
+    /// Where renames work, uploads go by rename as ever.
+    #[tokio::test]
+    async fn a_worker_uploads_by_rename_where_the_probe_renamed() {
+        let probing = Probing {
+            connection: 7,
+            ..Probing::default()
+        };
+        let (state, probes, direct, _) = upload_on(
+            crate::transport::mock::MockTransport::new(),
+            probing,
+            "renames",
+        )
+        .await;
+        assert_eq!(state, TransferState::Complete);
+        assert_eq!(probes, ["/in/sub"]);
+        assert!(direct.is_empty(), "{direct:?}");
     }
 
     /// An FTP `QUIT` to a server that vanished waited for a reply until TCP
