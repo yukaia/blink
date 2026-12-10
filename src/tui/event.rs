@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use crossterm::event::{
-    Event as CrosstermEvent, EventStream as CrosstermEventStream, KeyEvent, KeyEventKind,
+    Event as CrosstermEvent, EventStream as CrosstermEventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use futures::StreamExt;
+use futures::{FutureExt as _, Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::{Interval, MissedTickBehavior, interval};
 
@@ -332,6 +332,105 @@ pub struct EventStream {
     /// turns up something that isn't progress. Returned ahead of the channel
     /// on the next call so nothing is reordered or dropped.
     deferred: Option<AppEvent>,
+    /// Terminal events read along with a key burst (see [`read_burst`]) and
+    /// not yet returned, oldest first.
+    queued: std::collections::VecDeque<Result<Event>>,
+}
+
+/// The most keys [`read_burst`] takes in one go. A longer paste arrives as
+/// more than one, each a paste of its own.
+const MAX_BURST: usize = 4096;
+
+/// What a terminal event is to the App: `None` for one it doesn't want (a
+/// key release, a plain mouse move, focus changes).
+fn convert(ev: CrosstermEvent) -> Option<Event> {
+    match ev {
+        // Only presses: Windows also reports each release. A held key
+        // arrives as repeated presses, so holding an arrow still moves.
+        CrosstermEvent::Key(k) if k.kind == KeyEventKind::Press => Some(Event::Key(k)),
+        CrosstermEvent::Resize(_, _) => Some(Event::Resize),
+        CrosstermEvent::Mouse(m) if wanted_mouse(&m) => Some(Event::Mouse(m)),
+        CrosstermEvent::Paste(text) => Some(Event::Paste(text)),
+        _ => None,
+    }
+}
+
+/// The key `first` and the keys already waiting behind it, read without
+/// waiting for more: a paste, where the terminal has no bracketed paste
+/// (the Windows console), or keys queued while blink was busy. The first
+/// other event or error ends the burst, and is queued after it.
+///
+/// A burst [`burst_as_paste`] takes for pasted text comes back as one
+/// [`Event::Paste`], which the App puts into the open text field, or
+/// ignores; otherwise its keys come back one by one, as they would have.
+fn read_burst<S>(
+    first: KeyEvent,
+    stream: &mut S,
+    queued: &mut std::collections::VecDeque<Result<Event>>,
+) where
+    S: Stream<Item = std::io::Result<CrosstermEvent>> + Unpin,
+{
+    let mut keys = vec![first];
+    let mut after = None;
+    while keys.len() < MAX_BURST {
+        match stream.next().now_or_never() {
+            Some(Some(Ok(CrosstermEvent::Key(k)))) if k.kind == KeyEventKind::Press => {
+                keys.push(k);
+            }
+            // One the App doesn't want (a release) doesn't end the burst.
+            Some(Some(Ok(other))) => {
+                if let Some(ev) = convert(other) {
+                    after = Some(Ok(ev));
+                    break;
+                }
+            }
+            Some(Some(Err(e))) => {
+                after = Some(Err(e.into()));
+                break;
+            }
+            // Nothing waiting (or, never in crossterm 0.29, the end: the
+            // next read reports that).
+            Some(None) | None => break,
+        }
+    }
+    match burst_as_paste(&keys) {
+        Some(text) => queued.push_back(Ok(Event::Paste(text))),
+        None => queued.extend(keys.into_iter().map(|k| Ok(Event::Key(k)))),
+    }
+    queued.extend(after);
+}
+
+/// The text `keys` type, if they look pasted rather than pressed: all
+/// characters, Enter or Tab, and not one key over and over, which is a
+/// held key or keys pressed while blink was busy (or a lone key).
+///
+/// The danger this closes: pasted into a prompt as keys, a newline is
+/// Enter, which submits it, and the rest of the paste then runs as
+/// commands on the main view.
+fn burst_as_paste(keys: &[KeyEvent]) -> Option<String> {
+    if keys.iter().all(|k| k.code == keys[0].code) {
+        return None;
+    }
+    let mut text = String::with_capacity(keys.len());
+    for k in keys {
+        // Shift for capitals; Ctrl+Alt is how Windows reports AltGr, which
+        // types `@`, `\`, `{` and the like on many layouts. Ctrl alone is a
+        // command, Alt alone a shortcut.
+        let typing = k.modifiers.is_empty()
+            || k.modifiers == KeyModifiers::SHIFT
+            || k.modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if !typing {
+            return None;
+        }
+        match k.code {
+            KeyCode::Char(c) => text.push(c),
+            KeyCode::Enter => text.push('\n'),
+            KeyCode::Tab => text.push('\t'),
+            _ => return None,
+        }
+    }
+    Some(text)
 }
 
 impl EventStream {
@@ -341,11 +440,15 @@ impl EventStream {
             tick: tick_interval(tick_rate),
             app,
             deferred: None,
+            queued: Default::default(),
         }
     }
 
     pub async fn next(&mut self) -> Result<Event> {
         // Anything held back by the last coalesce pass goes first.
+        if let Some(ev) = self.queued.pop_front() {
+            return ev;
+        }
         if let Some(ev) = self.deferred.take() {
             return Ok(Event::App(ev));
         }
@@ -361,24 +464,23 @@ impl EventStream {
                     biased;
                     ev = crossterm.next() => {
                         match ev {
-                            Some(Ok(CrosstermEvent::Key(k))) => {
-                                // Only presses: Windows also reports each
-                                // release. A held key arrives as repeated
-                                // presses, so holding an arrow still moves.
-                                if k.kind == KeyEventKind::Press {
-                                    return Ok(Event::Key(k));
+                            // The Windows console has no bracketed paste
+                            // (crossterm reads its input records), so a
+                            // paste arrives as keys: see `read_burst`.
+                            // Elsewhere it is turned on, and arrives whole.
+                            Some(Ok(CrosstermEvent::Key(k)))
+                                if cfg!(windows) && k.kind == KeyEventKind::Press =>
+                            {
+                                read_burst(k, crossterm, &mut self.queued);
+                                if let Some(ev) = self.queued.pop_front() {
+                                    return ev;
                                 }
                             }
-                            Some(Ok(CrosstermEvent::Resize(_, _))) => {
-                                return Ok(Event::Resize);
+                            Some(Ok(other)) => {
+                                if let Some(ev) = convert(other) {
+                                    return Ok(ev);
+                                }
                             }
-                            Some(Ok(CrosstermEvent::Mouse(m))) if wanted_mouse(&m) => {
-                                return Ok(Event::Mouse(m));
-                            }
-                            Some(Ok(CrosstermEvent::Paste(text))) => {
-                                return Ok(Event::Paste(text));
-                            }
-                            Some(Ok(_)) => continue,
                             Some(Err(e)) => return Err(e.into()),
                             // crossterm 0.29 never ends the stream. Were it
                             // to, returning a tick would spin: the biased
@@ -473,6 +575,152 @@ fn drain_progress(app: &mut mpsc::UnboundedReceiver<AppEvent>) -> Option<AppEven
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- key bursts (pastes on the Windows console) ------------------------
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> CrosstermEvent {
+        CrosstermEvent::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn typed(text: &str) -> Vec<CrosstermEvent> {
+        text.chars()
+            .map(|c| match c {
+                '\n' => press(KeyCode::Enter, KeyModifiers::NONE),
+                c if c.is_uppercase() => press(KeyCode::Char(c), KeyModifiers::SHIFT),
+                c => press(KeyCode::Char(c), KeyModifiers::NONE),
+            })
+            .collect()
+    }
+
+    /// What `read_burst` makes of `events`, the first a key, then
+    /// nothing more waiting: as short labels, and the events it left unread.
+    fn burst(events: Vec<CrosstermEvent>) -> (Vec<String>, usize) {
+        let mut events = events.into_iter();
+        let Some(CrosstermEvent::Key(first)) = events.next() else {
+            panic!("a burst starts with a key");
+        };
+        let rest: Vec<std::io::Result<CrosstermEvent>> = events.map(Ok).collect();
+        let total = rest.len();
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&taken);
+        let mut stream = futures::stream::iter(rest)
+            .inspect(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .chain(futures::stream::pending());
+        let mut queued = std::collections::VecDeque::new();
+        read_burst(first, &mut stream, &mut queued);
+        let labels = queued
+            .into_iter()
+            .map(|ev| match ev.unwrap() {
+                Event::Paste(text) => format!("paste {text:?}"),
+                Event::Key(k) => format!("key {:?}", k.code),
+                Event::Resize => "resize".to_string(),
+                _ => "other".to_string(),
+            })
+            .collect();
+        (
+            labels,
+            total - taken.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// The danger: a two-line paste into a prompt. It comes back as one
+    /// paste, newline and all, not as keys with an Enter among them; the
+    /// event behind it keeps its place.
+    #[test]
+    fn a_pasted_burst_becomes_one_paste() {
+        let mut events = typed("new Name\nDy");
+        events.push(CrosstermEvent::Resize(80, 24));
+        let (labels, unread) = burst(events);
+        assert_eq!(labels, [r#"paste "new Name\nDy""#, "resize"]);
+        assert_eq!(unread, 0);
+    }
+
+    /// Windows reports each key's release too: they don't end the burst.
+    #[test]
+    fn key_releases_inside_a_burst_are_skipped() {
+        let mut events = Vec::new();
+        for ev in typed("ab") {
+            let CrosstermEvent::Key(k) = ev else {
+                unreachable!()
+            };
+            events.push(ev.clone());
+            events.push(CrosstermEvent::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..k
+            }));
+        }
+        assert_eq!(burst(events).0, [r#"paste "ab""#]);
+    }
+
+    /// AltGr, which Windows reports as Ctrl+Alt, types characters.
+    #[test]
+    fn altgr_characters_are_pasted() {
+        let events = vec![
+            press(KeyCode::Char('a'), KeyModifiers::NONE),
+            press(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            press(KeyCode::Char('b'), KeyModifiers::NONE),
+        ];
+        assert_eq!(burst(events).0, [r#"paste "a@b""#]);
+    }
+
+    /// Keys that aren't text, a held key, and a lone key all stay keys, in
+    /// order, as they were before.
+    #[test]
+    fn bursts_that_arent_text_stay_keys() {
+        let down = || press(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            burst(vec![down(), down(), down()]).0,
+            ["key Down", "key Down", "key Down"]
+        );
+
+        let j = || press(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(burst(vec![j(), j()]).0, ["key Char('j')", "key Char('j')"]);
+
+        let ctrl_s = press(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(
+            burst(vec![j(), ctrl_s]).0,
+            ["key Char('j')", "key Char('s')"]
+        );
+
+        let alt_x = press(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(
+            burst(vec![j(), alt_x]).0,
+            ["key Char('j')", "key Char('x')"]
+        );
+
+        assert_eq!(burst(vec![j()]).0, ["key Char('j')"]);
+    }
+
+    /// What a burst queued goes out before anything else, in order.
+    #[tokio::test]
+    async fn queued_events_come_first() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut events = EventStream::new(Duration::from_secs(60), rx);
+        events.deferred = Some(AppEvent::LocalDirsFailed { failures: vec![] });
+        events.queued.push_back(Ok(Event::Paste("x".into())));
+        events.queued.push_back(Ok(Event::Resize));
+        assert!(matches!(events.next().await.unwrap(), Event::Paste(t) if t == "x"));
+        assert!(matches!(events.next().await.unwrap(), Event::Resize));
+        assert!(matches!(
+            events.next().await.unwrap(),
+            Event::App(AppEvent::LocalDirsFailed { .. })
+        ));
+    }
+
+    /// A burst stops at `MAX_BURST` keys; the rest stay for the next read.
+    #[test]
+    fn a_long_burst_is_read_in_pieces() {
+        let text: String = "ab".repeat(MAX_BURST / 2 + 5);
+        let (labels, unread) = burst(typed(&text));
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].starts_with("paste"), "{labels:?}");
+        assert_eq!(unread, 10);
+    }
 
     /// Ctrl- and Alt-clicks are kept free for a future selection gesture:
     /// until then they do nothing, rather than act as a plain click.
