@@ -86,17 +86,6 @@ Options: read console input through the VT sequences
 paste from typing by timing, keys arriving faster than anyone types, and
 hold Enter in a text field while they do. Neither is small.
 
-## A terminal error skips the run loop's cleanup
-
-Found in the `tui/event.rs` audit (2026-11-20). `events.next().await?` in
-`App::run` (`tui/app/mod.rs`), like `terminal.clear()?`, `terminal.draw()?`
-and `self.after_draw(terminal)?` beside it, returns straight out of `run`, past the dispatcher shutdown and
-`flush_checkpoints()` after the loop. crossterm reports a failed terminal
-read (the terminal going away) as an error. Checkpoint marks are batched,
-so the jobs finished since the last flush are lost and transferred again on
-resume: repeated work, not corruption. Fix: break out of the loop with the
-error, run the cleanup, then return it.
-
 ## Features with no tests
 
 From `cargo llvm-cov` on 2026-12-10 (94.6% of lines, 94.2% of functions;
@@ -119,7 +108,8 @@ app-driven transfer starts (`start_upload_walk`, `start_download_walk`,
   - `ViewLoaded` for an image (choosing the protocol, or why there is
     none) and for an NFO;
   - `RemotePartsRemoved`.
-- **Things that need a real terminal.** `App::run`, `tui::run` and
+- **Things that need a real terminal.** `App::run`'s normal path (its
+  cleanup after a terminal error is covered), `tui::run` and
   `run_with_session`, raw mode, the panic hook's UI-thread check,
   `viewer::after_draw` (writes to stdout) and `main`'s dispatch. The
   escape sequences for entering and leaving the screen are covered;

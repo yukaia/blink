@@ -17,7 +17,6 @@ use ratatui::layout::Rect;
 
 use crate::preview::{self, FileViewKind};
 use crate::transport;
-use crate::tui::TuiTerminal;
 use crate::tui::event::AppEvent;
 use crate::tui::state::{ImageArea, ViewSource, Viewer, ViewerKind};
 
@@ -194,7 +193,14 @@ impl App {
     /// alone when their buffer contents don't change, so the image persists
     /// across ticks; we only need to re-emit when `image_needs_redraw` says
     /// so. Writing is all that happens here — see [`Self::image_output_for`].
-    pub(super) fn after_draw(&mut self, terminal: &mut TuiTerminal) -> std::io::Result<()> {
+    pub(super) fn after_draw<B>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+    ) -> crate::error::Result<()>
+    where
+        B: ratatui::backend::Backend,
+        crate::error::BlinkError: From<B::Error>,
+    {
         if !self.image_needs_redraw {
             return Ok(());
         }

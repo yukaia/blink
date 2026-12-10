@@ -596,7 +596,16 @@ impl App {
         app
     }
 
-    pub async fn run(mut self, terminal: &mut TuiTerminal) -> Result<()> {
+    pub async fn run(self, terminal: &mut TuiTerminal) -> Result<()> {
+        self.run_on(terminal).await
+    }
+
+    /// [`Self::run`] on any terminal, so a test can give it one that fails.
+    async fn run_on<B>(mut self, terminal: &mut ratatui::Terminal<B>) -> Result<()>
+    where
+        B: ratatui::backend::Backend,
+        crate::error::BlinkError: From<B::Error>,
+    {
         let rx = self.app_event_rx.take().expect("rx initialized in new()");
         let mut events = EventStream::new(TICK_INTERVAL, rx);
 
@@ -637,6 +646,35 @@ impl App {
             self.begin_connect(session);
         }
 
+        let ended = self.event_loop(terminal, &mut events).await;
+
+        // Cleanup, however the loop ended: a terminal error returned
+        // straight past it, and marks the checkpoint debounce held back
+        // were lost, their jobs transferred again on resume. Stop the
+        // dispatcher loop; in-flight workers are orphaned and run to
+        // completion against the runtime tear-down — we don't await them
+        // here. The cached password is dropped along with self.
+        if let Some(d) = self.dispatcher.take() {
+            d.shutdown().await;
+        }
+        self.flush_checkpoints();
+        self.pending_password = None;
+
+        ended
+    }
+
+    /// Draw, wait for an event, handle it; until quit, or the terminal
+    /// fails. Its errors are returned for [`Self::run_on`] to clean up
+    /// after.
+    async fn event_loop<B>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        events: &mut EventStream,
+    ) -> Result<()>
+    where
+        B: ratatui::backend::Backend,
+        crate::error::BlinkError: From<B::Error>,
+    {
         loop {
             if self.needs_terminal_clear {
                 terminal.clear()?;
@@ -662,20 +700,9 @@ impl App {
             self.close_answerless_prompt();
 
             if self.should_quit {
-                break;
+                return Ok(());
             }
         }
-
-        // Cleanup: stop the dispatcher loop. In-flight workers are orphaned
-        // and run to completion against the runtime tear-down — we don't
-        // await them here. The cached password is dropped along with self.
-        if let Some(d) = self.dispatcher.take() {
-            d.shutdown().await;
-        }
-        self.flush_checkpoints();
-        self.pending_password = None;
-
-        Ok(())
     }
 
     /// Close a host-key prompt on screen whose connection is gone — its
@@ -2365,6 +2392,88 @@ mod tests {
         a.active_checkpoints.insert(CheckpointKind::Download, cp);
 
         a.disconnect();
+
+        let on_disk = crate::checkpoint::Checkpoint::load(&name, &origin, CheckpointKind::Download)
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_disk.jobs[0].status(), crate::checkpoint::JobStatus::Done);
+    }
+
+    /// A terminal whose every draw fails, as crossterm's does once the
+    /// terminal has gone away. It still reports a size: `Terminal::new`
+    /// asks for one.
+    struct GoneTerminal(ratatui::backend::TestBackend);
+
+    impl ratatui::backend::Backend for GoneTerminal {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, _: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            Err(std::io::Error::other("the terminal is gone"))
+        }
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            Ok(ratatui::layout::Position::ORIGIN)
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _: P,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clear(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clear_region(&mut self, _: ratatui::backend::ClearType) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            Ok(self.0.size().unwrap())
+        }
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            Ok(self.0.window_size().unwrap())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A terminal error ends the run, but not before the cleanup: the
+    /// `?`s in the loop returned straight past it, and marks the debounce
+    /// held back were lost, their jobs transferred again on resume.
+    #[tokio::test]
+    async fn a_terminal_error_still_writes_marks_the_debounce_held_back() {
+        let (mut a, _cleanup) = checkpoint_app("flush-on-terminal-error");
+        let name = a.current_session.as_ref().unwrap().name.clone();
+        let origin = crate::transport::origin_of(a.current_session.as_ref().unwrap());
+        let job = |path: &str| crate::checkpoint::CheckpointJob::Download {
+            remote_path: format!("/srv/{path}"),
+            local_path: std::path::PathBuf::from(format!("/tmp/blink-test-{path}")),
+            status: crate::checkpoint::JobStatus::Pending,
+        };
+        let mut cp = crate::checkpoint::Checkpoint::new(
+            &name,
+            &origin,
+            CheckpointKind::Download,
+            vec![job("a.bin"), job("b.bin")],
+        );
+        cp.flush().unwrap();
+        cp.mark_done(0);
+        cp.flush_if_due().unwrap();
+        assert!(cp.is_dirty(), "within the debounce window: held back");
+        a.active_checkpoints.insert(CheckpointKind::Download, cp);
+
+        let mut terminal =
+            ratatui::Terminal::new(GoneTerminal(ratatui::backend::TestBackend::new(80, 24)))
+                .unwrap();
+        let err = a.run_on(&mut terminal).await.unwrap_err();
+        assert!(err.to_string().contains("the terminal is gone"), "{err}");
 
         let on_disk = crate::checkpoint::Checkpoint::load(&name, &origin, CheckpointKind::Download)
             .unwrap()
