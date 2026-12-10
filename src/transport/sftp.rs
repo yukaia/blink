@@ -1,11 +1,11 @@
 //! SFTP transport built on russh + russh-sftp.
 //!
 //! NOTE: russh and russh-sftp evolve their APIs across minor versions. The
-//! shape below targets `russh` 0.65.x and `russh-sftp` 3.0.x. If a `cargo build`
-//! reports method-not-found errors here, check the exact constructor / method
-//! names against the version actually pulled in by `Cargo.lock`. The trait
-//! interface in `transport::Transport` is stable; only this file should need
-//! tweaking.
+//! shape below targets `russh` 0.66.x and `russh-sftp` 4.0.x. If a `cargo
+//! build` reports method-not-found errors here, check the exact constructor /
+//! method names against the version actually pulled in by `Cargo.lock`. The
+//! trait interface in `transport::Transport` is stable; only this file should
+//! need tweaking.
 //!
 //! Things that moved in the 0.49 → 0.60 jump, for whoever does the next one:
 //! `Handler` uses native `async fn` instead of `#[async_trait]`; the
@@ -32,6 +32,17 @@
 //! (an agent declining to sign) no longer leaves the handle stuck. 0.65 also
 //! added agent session binding (`Handle::agent_session_binding`), which
 //! blink does not use.
+//!
+//! The 0.65 → 0.66 jump gated algorithms behind cargo features, so
+//! `Cargo.toml` names russh's features one by one (with `ring` in place of
+//! `aws-lc-rs`; see `ftps.rs`). Leaving out `key-encryption` drops the
+//! `Unpad` error variant [`key_needs_passphrase`] reads.
+//!
+//! The russh-sftp 3 → 4 jump made file handles an opaque `SftpHandle` rather
+//! than a `String`, so they are passed by reference. File names stay
+//! `String` unless its `raw-string` feature is on, which blink does not
+//! enable: a remote name that isn't UTF-8 can't be addressed (see
+//! `docs/BACKLOG.md`).
 
 use crate::transfer::MAX_QUEUED_JOBS;
 use std::path::Path;
@@ -795,7 +806,7 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::Privat
 /// missing or wrong.
 ///
 /// By error variant rather than message text, which upstream can reword.
-/// The variants, per format, as russh 0.65 reports them:
+/// The variants, per format, as russh 0.66 reports them:
 ///
 /// | format                  | no passphrase        | wrong passphrase            |
 /// |-------------------------|----------------------|-----------------------------|
