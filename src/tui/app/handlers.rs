@@ -722,12 +722,14 @@ impl App {
     }
 
     pub(super) fn handle_viewer(&mut self, key: KeyEvent) {
+        // A page is the rows on screen, as for the log and the help.
+        let page = self.viewer_rows() as isize;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.close_viewer(),
             KeyCode::Up | KeyCode::Char('k') => self.viewer_scroll(-1),
             KeyCode::Down | KeyCode::Char('j') => self.viewer_scroll(1),
-            KeyCode::PageUp => self.viewer_scroll(-20),
-            KeyCode::PageDown | KeyCode::Char(' ') => self.viewer_scroll(20),
+            KeyCode::PageUp => self.viewer_scroll(-page),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.viewer_scroll(page),
             KeyCode::Home | KeyCode::Char('g') => self.viewer_scroll_to(0),
             KeyCode::End | KeyCode::Char('G') => self.viewer_scroll_to(usize::MAX),
             _ => {}
@@ -1779,21 +1781,43 @@ mod tests {
         assert_eq!(scroll_of(&a), 99 - rows, "one line up moves at once");
     }
 
+    /// A page is what the viewer shows, as in the log and the help: a
+    /// fixed 20 lines skipped text on a tall terminal and repeated it on
+    /// a short one.
+    #[test]
+    fn a_viewer_page_is_the_rows_it_shows() {
+        let mut a = viewing(text_lines(500));
+        super::super::tests_support::draw(&a);
+        let rows = usize::from(a.hit.get().viewer_body.unwrap().height);
+        assert_ne!(rows, 20, "the test needs a page that isn't 20 lines");
+        press(&mut a, KeyCode::PageDown);
+        assert_eq!(scroll_of(&a), rows);
+        press(&mut a, KeyCode::Char(' '));
+        assert_eq!(scroll_of(&a), 2 * rows);
+        press(&mut a, KeyCode::PageUp);
+        assert_eq!(scroll_of(&a), rows);
+    }
+
     #[test]
     fn viewer_keys_scroll_and_stop_at_both_ends() {
         let mut a = viewing(text_lines(50));
+        super::super::tests_support::draw(&a);
+        let page = usize::from(a.hit.get().viewer_body.unwrap().height);
+        // Two pages reach past the end, which is a page from the bottom.
+        let last = 50 - page;
+        assert!(page < last && last < 2 * page, "page {page}");
         let steps: [(KeyCode, usize); 11] = [
             (KeyCode::Char('j'), 1),
             (KeyCode::Down, 2),
             (KeyCode::Char('k'), 1),
             (KeyCode::Up, 0),
             (KeyCode::Up, 0),
-            (KeyCode::PageDown, 20),
-            (KeyCode::Char(' '), 40),
-            (KeyCode::PageDown, 49),
-            (KeyCode::PageUp, 29),
+            (KeyCode::PageDown, page),
+            (KeyCode::Char(' '), last),
+            (KeyCode::PageDown, last),
+            (KeyCode::PageUp, last - page),
             (KeyCode::Home, 0),
-            (KeyCode::End, 49),
+            (KeyCode::End, last),
         ];
         for (code, want) in steps {
             press(&mut a, code);
@@ -1802,7 +1826,7 @@ mod tests {
         press(&mut a, KeyCode::Char('g'));
         assert_eq!(scroll_of(&a), 0);
         press(&mut a, KeyCode::Char('G'));
-        assert_eq!(scroll_of(&a), 49);
+        assert_eq!(scroll_of(&a), last);
     }
 
     #[test]

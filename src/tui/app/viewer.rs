@@ -182,7 +182,7 @@ impl App {
     }
 
     /// Lines of text the viewer showed when last drawn; one before then.
-    fn viewer_rows(&self) -> usize {
+    pub(super) fn viewer_rows(&self) -> usize {
         self.hit
             .get()
             .viewer_body
