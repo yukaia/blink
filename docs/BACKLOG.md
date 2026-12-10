@@ -70,22 +70,21 @@ Options weighed so far:
 Whatever is chosen, the stranded `.blink-part` needs a story too: the
 checkpoint discard tries to delete it, and that `DELE` is refused as well.
 
-## Pasted text is typed as keystrokes
+## Pasted text is typed as keystrokes, on Windows
 
-Found in the `tui/event.rs` audit (2026-11-20). blink never enables
-bracketed paste, and `EventStream::next` drops `Event::Paste` anyway, so a
-terminal delivers a paste as one key event per character, a newline as
-Enter. A two-line paste into the rename prompt submits it with the first
-line, and the rest lands on the main view as commands: on the remote pane,
-`D` opens the delete prompt and `y` confirms it, so `report⏎Daily summary`
-renames the file and then deletes it. `q`, `c`, `C` and the rest act too.
+Fixed elsewhere 2026-12-10: bracketed paste is on while the TUI is up, and
+`App::handle_paste` puts a paste into the open text field, newlines and
+control characters dropped. crossterm has no bracketed paste for the
+Windows console (it reads input records, and refuses the command), so
+there a paste still arrives as a keystroke per character, a newline as
+Enter. A two-line paste into the rename prompt submits it, and the rest
+runs on the main view: on the remote pane, `D` then `y` deletes the file
+just renamed.
 
-Plan: `EnableBracketedPaste` in `tui/mod.rs` beside `EnableMouseCapture`
-(and its `Disable` on every exit path); pass `Event::Paste` through
-`event.rs`; in the App, insert it into whichever text field is open with
-newlines and control characters stripped, and ignore it when none is.
-crossterm has no bracketed paste for the Windows console, so a paste there
-still arrives as keys; Windows Terminal delivers it that way regardless.
+Options: read console input through the VT sequences
+(`ENABLE_VIRTUAL_TERMINAL_INPUT`), which crossterm doesn't do; or tell a
+paste from typing by timing, keys arriving faster than anyone types, and
+hold Enter in a text field while they do. Neither is small.
 
 ## A terminal error skips the run loop's cleanup
 

@@ -648,6 +648,7 @@ impl App {
             match events.next().await? {
                 Event::Key(k) => self.handle_key(k),
                 Event::Mouse(m) => self.handle_mouse(m),
+                Event::Paste(text) => self.handle_paste(text),
                 Event::App(e) => self.handle_app_event(e),
                 Event::Tick => {}
                 Event::Resize => {
