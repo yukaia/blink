@@ -1088,6 +1088,25 @@ mod tests {
         assert!(new.is_some(), "a folder of its own");
     }
 
+    /// What discarding a checkpoint goes by: known answers only, never a
+    /// probe; `rename` and `direct` need none.
+    #[tokio::test]
+    async fn known_direct_never_probes() {
+        use crate::session::UploadMode;
+        let folders = UploadFolders::default();
+        assert!(!folders.known_direct(UploadMode::Auto, "/in/sub").await);
+        assert!(!folders.known_direct(UploadMode::Rename, "/in").await);
+        assert!(folders.known_direct(UploadMode::Direct, "/in").await);
+        let mut t = crate::transport::mock::MockTransport::new().refusing_renames();
+        folders
+            .decide(UploadMode::Auto, "/in", &mut t)
+            .await
+            .unwrap();
+        assert!(folders.known_direct(UploadMode::Auto, "/in/sub").await);
+        assert!(!folders.known_direct(UploadMode::Auto, "/pub").await);
+        assert!(!folders.known_direct(UploadMode::Rename, "/in/sub").await);
+    }
+
     /// The setting's other values decide without asking the server.
     #[tokio::test]
     async fn rename_and_direct_need_no_probe() {

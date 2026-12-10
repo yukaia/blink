@@ -3334,6 +3334,16 @@ mod integration {
             Some(&b"hello"[..])
         );
 
+        // `upload_mode` is FTP's: SFTP always renames, so its probe says
+        // so without a file stored, and a direct upload is refused.
+        let probe = t.probe_upload_folder("/d").await.unwrap();
+        assert_eq!(probe.outcome, crate::transport::UploadProbe::Renames);
+        assert_eq!(probe.stranded, None);
+        let direct = t.upload_direct(&up, "/d/x.txt", None).await.unwrap_err();
+        assert!(direct.to_string().contains("FTP and FTPS only"), "{direct}");
+        assert!(!store.lock().await.contains_key("/d/x.txt"));
+        assert_eq!(store.lock().await.len(), 2, "nothing else stored");
+
         let listing = t.list("/d").await.unwrap();
         let names: Vec<&str> = listing
             .entries

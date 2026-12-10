@@ -712,6 +712,83 @@ mod tests {
         ));
     }
 
+    /// A paste with a Tab in it keeps it; one with a key that isn't text
+    /// in it (an arrow) stays keys, in order.
+    #[test]
+    fn tabs_paste_and_arrows_dont() {
+        let mut events = typed("a");
+        events.push(press(KeyCode::Tab, KeyModifiers::NONE));
+        events.extend(typed("b"));
+        assert_eq!(burst(events).0, [r#"paste "a\tb""#]);
+
+        let mut events = typed("ab");
+        events.push(press(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            burst(events).0,
+            ["key Char('a')", "key Char('b')", "key Down"]
+        );
+    }
+
+    /// A read error ends the burst and is queued after it, not dropped.
+    #[test]
+    fn a_read_error_ends_the_burst_and_is_kept() {
+        let mut rest: Vec<std::io::Result<CrosstermEvent>> =
+            typed("bc").into_iter().map(Ok).collect();
+        rest.push(Err(std::io::Error::other("console gone")));
+        rest.extend(typed("d").into_iter().map(Ok));
+        let mut stream = futures::stream::iter(rest).chain(futures::stream::pending());
+        let mut queued = std::collections::VecDeque::new();
+        let CrosstermEvent::Key(first) = typed("a").remove(0) else {
+            unreachable!()
+        };
+        read_burst(first, &mut stream, &mut queued);
+        assert!(matches!(queued.pop_front(), Some(Ok(Event::Paste(t))) if t == "abc"));
+        let err = queued.pop_front().unwrap().err().expect("the error");
+        assert!(err.to_string().contains("console gone"), "{err}");
+        assert!(queued.is_empty(), "`d` is left for the next read");
+    }
+
+    /// What the App gets for each kind of terminal event.
+    #[test]
+    fn terminal_events_convert_as_the_app_wants_them() {
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(
+            convert(CrosstermEvent::Mouse(click)),
+            Some(Event::Mouse(_))
+        ));
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            ..click
+        };
+        assert!(convert(CrosstermEvent::Mouse(moved)).is_none());
+        assert!(matches!(
+            convert(CrosstermEvent::Paste("p".into())),
+            Some(Event::Paste(t)) if t == "p"
+        ));
+        assert!(matches!(
+            convert(CrosstermEvent::Resize(1, 1)),
+            Some(Event::Resize)
+        ));
+        assert!(convert(CrosstermEvent::FocusGained).is_none());
+        let CrosstermEvent::Key(k) = typed("a").remove(0) else {
+            unreachable!()
+        };
+        assert!(matches!(
+            convert(CrosstermEvent::Key(k)),
+            Some(Event::Key(_))
+        ));
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..k
+        };
+        assert!(convert(CrosstermEvent::Key(release)).is_none());
+    }
+
     /// A burst stops at `MAX_BURST` keys; the rest stay for the next read.
     #[test]
     fn a_long_burst_is_read_in_pieces() {
