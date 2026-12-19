@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
 
+use suppaftp::rustls::crypto::CryptoProvider;
 use suppaftp::rustls::pki_types::CertificateDer;
 use suppaftp::rustls::{ClientConfig, RootCertStore};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
@@ -213,17 +214,20 @@ impl FtpsTransport {
 
         let captured_pin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+        let builder = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| BlinkError::connect(format!("ftps tls config: {e}")))?;
         let config = if session.accept_invalid_certs {
             let verifier = pinning::PinningVerifier::new(
                 session.cert_sha256.clone(),
                 Arc::clone(&captured_pin),
             );
-            ClientConfig::builder()
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth()
         } else {
-            ClientConfig::builder()
+            builder
                 .with_root_certificates(trusted_roots())
                 .with_no_client_auth()
         };
@@ -258,11 +262,26 @@ impl FtpsTransport {
 
 ftp_impl::delegate_ftp_transport!(FtpsTransport, Ftps);
 
+/// The crypto provider every TLS config here is built with: ring, named
+/// outright. rustls' process default would pick one from the enabled crate
+/// features instead, and panic on connect if a dependency ever switched
+/// `aws-lc-rs` on beside it; naming it leaves nothing to pick.
+///
+/// rustls 0.23.48 deprecates the ring provider for lacking post-quantum key
+/// exchange, so FTPS negotiates classical key exchange only. ring over
+/// aws-lc-rs is deliberate (see the russh entry in Cargo.toml and
+/// `aws_lc_stays_out_of_the_dependency_graph`), and this is the one place
+/// that choice is allowed past the deprecation.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(suppaftp::rustls::crypto::ring::default_provider())
+}
+
 /// Certificate verifier used when `accept_invalid_certs = true`.
 ///
 /// Always:
 /// - Verifies handshake signatures against the cert's public key, using
-///   the ring crypto provider already pulled in by rustls-ring.
+///   the algorithms of [`crypto_provider`].
 ///
 /// Never checks the names in the certificate: the pin is the identity, as
 /// an SSH host key is, and the signature check proves the server holds its
@@ -285,7 +304,7 @@ mod pinning {
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
     use suppaftp::rustls::crypto::{
-        self, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+        WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
     };
     use suppaftp::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use suppaftp::rustls::server::ParsedCertificate;
@@ -307,13 +326,9 @@ mod pinning {
 
     impl PinningVerifier {
         pub fn new(expected_pin: Option<String>, captured_pin: Arc<Mutex<Option<String>>>) -> Self {
-            // rustls 0.23.48 deprecates the ring provider for lacking
-            // post-quantum key exchange. Only its signature algorithms are
-            // taken here, which that doesn't touch, and ring over aws-lc-rs
-            // is deliberate (see the russh entry in Cargo.toml). The list
-            // itself isn't public, so the provider is the only way to it.
-            #[allow(deprecated)]
-            let sig_algs = crypto::ring::default_provider().signature_verification_algorithms;
+            // The list itself isn't public, so the provider is the only
+            // way to it.
+            let sig_algs = super::crypto_provider().signature_verification_algorithms;
             Self {
                 expected_pin,
                 captured_pin,
@@ -450,20 +465,6 @@ mod pinning {
         #[test]
         fn hex_empty() {
             assert_eq!(to_hex(&[]), "");
-        }
-
-        /// `ClientConfig::builder()` picks rustls' crypto provider from the
-        /// enabled crate features, and panics outright when both `ring` and
-        /// `aws-lc-rs` are on. Nothing in the process installs a provider by
-        /// hand, so exactly one backend must reach rustls — a dependency that
-        /// drags in the other turns every FTPS connect into a panic.
-        #[test]
-        fn exactly_one_crypto_provider_reaches_rustls() {
-            use suppaftp::rustls::{ClientConfig, RootCertStore};
-
-            let _ = ClientConfig::builder()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth();
         }
 
         /// blink builds `ring` only. `russh` would otherwise pull `aws-lc-rs`
@@ -686,7 +687,9 @@ mod integration {
         let cert = CertificateDer::from(der(identity.0));
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der(identity.1)));
         let key = any_supported_type(&key).expect("fixture key should load");
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(super::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(Serve(Arc::new(CertifiedKey::new(
                 vec![cert],
