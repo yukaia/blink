@@ -6,19 +6,6 @@ spec in `docs/superpowers/specs/` instead.
 
 ---
 
-## `ssh-key` reaches a release
-
-Watch `russh` rather than `ssh-key` directly: it pins it with an exact `=`
-requirement, so it moves when russh moves. blink is on a pre-release
-(`ssh-key 0.7.0-rc.13`).
-
-`rsa` is done: russh 0.65.2 relaxed its pin to `rsa 0.10`, the lockfile is on
-`rsa 0.10.0`, and the RUSTSEC-2023-0071 ignore and README caveat are gone.
-
-Last checked 2026-12-10: russh 0.66.1, the latest and what blink is on, pins
-`ssh-key =0.7.0-rc.13`. `ssh-key 0.7.0` is out, but no russh release uses it
-yet.
-
 ## russh can't load an encrypted legacy-PEM ECDSA key
 
 Found while pinning the passphrase errors (`key_needs_passphrase` in
@@ -29,8 +16,8 @@ parses the result as PKCS#1 and reports "unexpected ASN.1 DER tag:
 expected INTEGER, got OCTET STRING". The user sees a load error, not a
 passphrase prompt. The same key in OpenSSH or PKCS#8 format loads fine,
 and `ssh-keygen -p -f <key>` converts it to OpenSSH. The unencrypted
-form of the same key loads. Upstream's bug, still there in russh 0.66.1
-(checked 2026-12-10: `decode_pkcs5` parses every decrypted key as RSA
+form of the same key loads. Upstream's bug, still there in russh 0.66.2
+(checked 2026-12-19: `decode_pkcs5` parses every decrypted key as RSA
 PKCS#1) and not yet reported. blink's load error now names the
 workaround (`load_key`, pinned by `ECDSA_PEM_KEY_ENCRYPTED`); drop that,
 and the README's caveat under Connectivity, once a russh release loads
