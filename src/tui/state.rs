@@ -250,8 +250,13 @@ impl PaneState {
             .then(|| self.entries.get(self.cursor).map(|e| e.raw_name.clone()))
             .flatten();
         if refresh {
-            self.selected
-                .retain(|name| entries.iter().any(|e| &e.raw_name == name));
+            // A set, not a scan per name: with all of 50,000 files selected
+            // that froze the interface for seconds on every refresh.
+            if !self.selected.is_empty() {
+                let listed: std::collections::HashSet<&str> =
+                    entries.iter().map(|e| e.raw_name.as_str()).collect();
+                self.selected.retain(|name| listed.contains(name.as_str()));
+            }
         } else {
             self.selected.clear();
             // The filter was for the folder left, as the selection was.

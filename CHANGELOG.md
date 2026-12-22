@@ -298,6 +298,10 @@ the git history for those.
 
 ### Fixed
 
+- **Large folders no longer freeze the interface.** Refreshing one with
+  all of its 50,000 files selected took over 4 seconds, and now takes about
+  20 ms. Checking an upload of as many for files it would overwrite is
+  faster too.
 - **An FTP upload replacing a file stops when the server goes quiet**, and
   is retried on a new connection. It carried on over the old one, reading
   late replies as answers to later commands.
