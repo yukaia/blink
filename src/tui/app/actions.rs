@@ -226,7 +226,9 @@ impl App {
                         &form.original_name,
                         &name,
                         &crate::transport::origin_of(&original),
-                    ) {
+                    )
+                    .failures
+                    {
                         self.push_log(LogLevel::Warn, failure);
                     }
                 }

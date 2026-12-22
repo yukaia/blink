@@ -64,7 +64,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::{self, BlinkError, Result};
 use crate::known_hosts::{self, KeyStatus, SessionTrust};
 use crate::session::{AuthMethod, Protocol, Session};
-use crate::transport::error_map::map_sftp;
+use crate::transport::error_map::{map_sftp, map_sftp_io};
 use crate::transport::{EntryKind, ProgressUpdate, RemoteEntry, Transport};
 
 // ---------------------------------------------------------------------------
@@ -798,8 +798,19 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::Privat
         {
             return Ok(key);
         }
+        // Of legacy PEM's ciphers russh knows only AES-128-CBC
+        // (`decode_secret_key`, 0.66.2). It parses a key under any other as
+        // a plain one, so no passphrase helps, and none is asked for.
+        if let Some(cipher) = unsupported_pem_cipher(&text) {
+            return Err(BlinkError::auth(format!(
+                "load key {path}: blink can't read a legacy PEM key encrypted with \
+                 {cipher}. `ssh-keygen -p -f {path}` rewrites it in the OpenSSH \
+                 format, which loads, keeping a passphrase ({e})",
+                path = path.display(),
+            )));
+        }
         // russh decrypts an encrypted legacy-PEM ECDSA key and then parses
-        // it as RSA (`decode_pkcs5`, still so in 0.66.1), so it never loads,
+        // it as RSA (`decode_pkcs5`, still so in 0.66.2), so it never loads,
         // and its error is about ASN.1 tags. Say what does work.
         if passphrase.is_some() && is_encrypted_pem_ec_key(&text) {
             return Err(BlinkError::auth(format!(
@@ -812,6 +823,23 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::Privat
         }
         Err(load_error(&e))
     })
+}
+
+/// The cipher of an encrypted legacy-PEM key, when it's one russh can't
+/// decrypt: anything but AES-128-CBC. AES-256-CBC is a common choice with
+/// `openssl genrsa -traditional`.
+fn unsupported_pem_cipher(text: &str) -> Option<&str> {
+    let mut lines = text.trim_start().lines();
+    if !matches!(
+        lines.next(),
+        Some("-----BEGIN RSA PRIVATE KEY-----" | "-----BEGIN EC PRIVATE KEY-----")
+    ) {
+        return None;
+    }
+    let (cipher, _iv) = lines
+        .find_map(|l| l.strip_prefix("DEK-Info: "))?
+        .split_once(',')?;
+    (cipher != "AES-128-CBC").then_some(cipher)
 }
 
 /// Whether `text` is an ECDSA key in the legacy PEM format, encrypted.
@@ -1867,9 +1895,12 @@ impl Transport for SftpTransport {
         remote
             .take(limit.saturating_add(1))
             .read_to_end(&mut buf)
-            .await?;
+            .await
+            .map_err(|e| map_sftp_io("read", remote_path, e))?;
         if buf.len() as u64 > limit {
-            return Err(BlinkError::transport("file exceeds preview size limit"));
+            return Err(BlinkError::transport(format!(
+                "read {remote_path}: file exceeds preview size limit"
+            )));
         }
         Ok(Bytes::from(buf))
     }
@@ -2028,6 +2059,24 @@ mod key_passphrase_tests {
             .to_string();
         assert!(err.contains("ssh-keygen -p -f "), "{err}");
         assert!(err.contains("legacy PEM format"), "{err}");
+    }
+
+    /// russh takes a legacy PEM key under another cipher for a plain one, so
+    /// the error was about ASN.1 tags, and no passphrase was asked for. The
+    /// header alone decides that, so the ciphertext needn't match it here.
+    #[test]
+    fn a_pem_key_under_another_cipher_names_the_conversion() {
+        for key in [RSA_PEM_KEY_ENCRYPTED, ECDSA_PEM_KEY_ENCRYPTED] {
+            let key = key.replace("AES-128-CBC", "AES-256-CBC");
+            for passphrase in [None, Some(TEST_PASSPHRASE)] {
+                let err = load(&key, passphrase).unwrap_err().to_string();
+                assert!(err.contains("encrypted with AES-256-CBC"), "{err}");
+                assert!(err.contains("ssh-keygen -p -f "), "{err}");
+            }
+        }
+        for key in [RSA_PEM_KEY_ENCRYPTED, RSA_PEM_KEY, ED25519_KEY] {
+            assert_eq!(unsupported_pem_cipher(key), None);
+        }
     }
 
     /// Only that format gets the hint: a plain PEM RSA key that fails for
@@ -4031,7 +4080,8 @@ mod integration {
             .await
             .expect_err("five bytes are over a limit of four");
         assert!(
-            err.to_string().contains("exceeds preview size limit"),
+            err.to_string()
+                .contains("/five.txt: file exceeds preview size limit"),
             "{err}"
         );
         let got = with_timeout(transport.read_to_bytes("/five.txt", 5), "at the limit")

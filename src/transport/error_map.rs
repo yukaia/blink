@@ -51,6 +51,20 @@ pub fn map_sftp(op: &str, path: &str, err: SftpError) -> BlinkError {
     }
 }
 
+/// Classify an error from reading a `russh-sftp` file as a stream.
+///
+/// The stream reports `std::io::Error`, with russh-sftp's own error inside
+/// when the request itself failed; that goes through [`map_sftp`], so a
+/// lost connection is [`BlinkError::Disconnected`] here too. A failure the
+/// server answered with carries only its message, and is
+/// [`BlinkError::Transport`].
+pub fn map_sftp_io(op: &str, path: &str, err: std::io::Error) -> BlinkError {
+    match err.downcast::<SftpError>() {
+        Ok(e) => map_sftp(op, path, e),
+        Err(e) => BlinkError::transport(format!("{op} {path}: {e}")),
+    }
+}
+
 /// Classify a `suppaftp` error against `(op, path)` context.
 ///
 /// - `ConnectionError(_)` / `SecureError(_)` → [`BlinkError::Disconnected`]
@@ -172,6 +186,22 @@ mod tests {
             status,
             body: b"test".to_vec(),
         })
+    }
+
+    /// As russh-sftp's file stream hands them over.
+    #[test]
+    fn a_stream_error_keeps_what_russh_sftp_said() {
+        for lost in [
+            SftpError::Timeout,
+            SftpError::UnexpectedBehavior("RecvError".into()),
+        ] {
+            let e = map_sftp_io("read", "/x", lost.into());
+            assert!(matches!(e, BlinkError::Disconnected(_)), "{e:?}");
+            assert!(e.to_string().contains("read /x: "), "{e}");
+        }
+        let e = map_sftp_io("read", "/x", std::io::Error::other("bad sector"));
+        assert!(matches!(e, BlinkError::Transport(_)), "{e:?}");
+        assert!(e.to_string().contains("read /x: bad sector"), "{e}");
     }
 
     #[test]
