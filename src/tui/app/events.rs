@@ -65,18 +65,16 @@ impl App {
                     } else if let Err(e) = session.save() {
                         // The pin is the whole of the trust decision for a
                         // session with chain validation disabled: without it
-                        // on disk, the *next* connect trusts the first
-                        // certificate it is shown all over again. A warning
-                        // buried in the log undersells that — this connection
-                        // is fine, but the protection the user thinks they
-                        // have does not exist yet.
+                        // on disk, the *next* connect asks about whatever
+                        // certificate it is shown all over again, instead of
+                        // refusing a changed one.
                         self.push_log(
                             LogLevel::Error,
                             format!(
                                 "could not save the FTPS certificate pin for `{}`: {e} — \
                                  this connection is verified, but the next one will \
-                                 trust whatever certificate it is offered. Fix the \
-                                 session file's permissions and reconnect.",
+                                 ask about the certificate again, and can't tell \
+                                 you if it has changed",
                                 session.name
                             ),
                         );
@@ -885,7 +883,8 @@ impl App {
                     format!(
                         "complete: {} ({})",
                         j.remote_path,
-                        format_bytes(j.bytes_total)
+                        // The total stays 0 when the server won't say it.
+                        format_bytes(j.bytes_total.max(j.bytes_done))
                     )
                 };
                 self.push_log(LogLevel::Success, msg);

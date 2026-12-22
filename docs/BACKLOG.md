@@ -81,79 +81,12 @@ runs:
   escape sequences for entering and leaving the screen are covered;
   the rest would need a pseudo-terminal harness.
 
-## Bugs from the second code audit, 2026-12-22
-
-Every source file read again, then each finding checked. Four others were
-fixed the same day. The first four below were reproduced with a throwaway
-test and the fifth with the real program; the last two are from reading
-the code. All are minor.
-
-- **"Passphrase incorrect" before one was tried.** Esc on the connecting
-  screen (`Screen::Connection` in `tui/app/mod.rs`) leaves
-  `passphrase_attempted` set, so after entering a passphrase and
-  cancelling, the next encrypted key's first prompt says it was wrong.
-  Reset it there, as Esc on the passphrase prompt does.
-- **Theme and session files with a byte-order mark don't load**
-  (`load_from` in `theme.rs` and `session.rs`): "missing [colors]" /
-  "missing [session] section". `config.rs` `parse_file` strips it.
-- **"complete: … (0 B)" for an FTP download of unknown size**: the
-  `Complete` arm in `tui/app/events.rs` prints `bytes_total`, which stays
-  0 when the server doesn't answer SIZE. `bytes_done` is right.
-- **A dropped SFTP connection isn't retried if it had moved no file yet**
-  (a pooled one that only made folders, say). `open_sftp_channel` and
-  `transfer_session` in `transport/sftp.rs` report the dead connection as
-  `Transport`, and the dispatcher retries only `Disconnected`.
-- **SIGTERM and SIGHUP leave the terminal in raw mode on the alternate
-  screen**, and skip the checkpoint flush a quit does. Nothing handles
-  signals.
-- **The message for a certificate pin that couldn't be saved is wrong**
-  (`Connected` in `tui/app/events.rs`): it says the next connect will
-  trust whatever certificate it is offered, but that connect asks. The
-  comment above it says the same.
-- **A stall while replacing a file can strand the old one unmentioned.**
-  On an SFTP server without `posix-rename`, `finalize_remote_rename` puts
-  one 60 s deadline around moving the old file to `.blink-old`, renaming
-  and moving it back. If it expires in between, the error doesn't say
-  where the old file is.
-
 ## Findings from the code audit of 2026-12-21
 
 Every `.rs` file was read on its own. Nothing critical turned up. Line
 numbers are as of `eb034bd`. Rechecked on 2026-12-22, and the bugs fixed
 then. The sections below were mostly, not wholly, rechecked, and no
 performance item has been measured.
-
-### Hardening, no live bug
-
-- **FTP `close()` has no QUIT deadline of its own**
-  (`transport/ftp_impl.rs`). Every production caller goes through the
-  dispatcher's `close_within`, so nothing hangs today; a new caller could.
-  `timed_ftp("quit", "", self.stream.quit())` would cover it.
-- **`remove_orphan_parts` deletes the sidecar even when the partial's
-  removal failed** (`checkpoint.rs`; reproduced). Harmless: that partial
-  was due for deletion, and a later sweep still may delete it.
-- **`rename_one` leaves jobs in two checkpoints** if the write under the
-  new name works and the remove of the old file, in the same folder, then
-  fails (`checkpoint.rs`). Very unlikely. The failure is reported, but not
-  that the jobs are now in both.
-
-### Errors with no path
-
-`BlinkError::Io(#[from])` carries no path, so a bare `?` on local I/O
-shows "io error: Permission denied (os error 13)". The code next to it
-usually names the file (FTP's "write {part}: …", known_hosts'
-`read_error`). Bare sites:
-- `sftp.rs` download: `create_dir_all`, `open_part`, `flush`,
-  `sync_all`, `pipelined_download`'s `write_all`; upload:
-  `read_local_full`.
-- `ftp_impl.rs`: `create_dir_all`, `open_part`, `ftp_store`'s
-  `local.read`.
-- `transport/mod.rs`: `finish_download`'s `symlink_metadata`.
-- `known_hosts.rs` `append`: open, write, sync, `sync_parent_dir`. This
-  one reaches the user through the host-key prompt.
-- `checkpoint.rs` `load_from` and `remove`: neither the size-limit nor
-  the parse error names the file.
-- `theme.rs` `load_from`.
 
 ### Stale or wrong docs
 

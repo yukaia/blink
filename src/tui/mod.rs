@@ -222,6 +222,37 @@ fn leave_screen(out: &mut impl io::Write) -> io::Result<()> {
     execute!(out, Show)
 }
 
+/// Resolves when blink is told to end from outside: SIGTERM (`kill`, a
+/// shutdown) or SIGHUP (its terminal closed). Their default is to end the
+/// process on the spot, which left the shell in raw mode on the alternate
+/// screen, and lost the checkpoint marks not yet written. Never resolves off
+/// Unix. The signals are caught from the call on, not from the first poll.
+pub(crate) fn stop_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut caught: Vec<_> = [SignalKind::terminate(), SignalKind::hangup()]
+            .into_iter()
+            .filter_map(|kind| {
+                signal(kind)
+                    .inspect_err(|e| tracing::warn!("can't catch a signal: {e}"))
+                    .ok()
+            })
+            .collect();
+        std::future::poll_fn(move |cx| {
+            if caught.iter_mut().any(|s| s.poll_recv(cx).is_ready()) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        std::future::pending()
+    }
+}
+
 /// Run the TUI to completion. Always restores the terminal even on error.
 ///
 /// `warnings` are things to tell the user from before the TUI started —

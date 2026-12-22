@@ -560,12 +560,16 @@ pub fn append(host: &str, port: u16, key_type: &str, key_b64: &str) -> Result<Sa
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&path)?;
-    file.write_all(line.as_bytes())?;
-    file.sync_data()?;
+    let write_error =
+        |e: std::io::Error| BlinkError::other(format!("could not write {}: {e}", path.display()));
+    let mut file = opts.open(&path).map_err(write_error)?;
+    file.write_all(line.as_bytes()).map_err(write_error)?;
+    file.sync_data().map_err(write_error)?;
     if raw.is_empty() {
         // Possibly a new file: make its name durable too.
-        paths::sync_parent_dir(&path)?;
+        paths::sync_parent_dir(&path).map_err(|e| {
+            BlinkError::other(format!("could not sync {}'s folder: {e}", path.display()))
+        })?;
     }
     Ok(Saved::Added)
 }

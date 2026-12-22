@@ -163,9 +163,17 @@ impl Theme {
     pub fn load_from(path: &Path) -> Result<Self> {
         // Enforce a size limit before parsing so a large or malicious theme
         // file cannot exhaust memory.
-        let file = fs::File::open(path)?;
+        let read_error = |e: std::io::Error| BlinkError::config(format!("{}: {e}", path.display()));
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            // Bare, for `load_rgb` to tell apart.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(e) => return Err(read_error(e)),
+        };
         let mut raw = String::new();
-        file.take(MAX_THEME_BYTES + 1).read_to_string(&mut raw)?;
+        file.take(MAX_THEME_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(read_error)?;
         if raw.len() as u64 > MAX_THEME_BYTES {
             return Err(BlinkError::config(format!(
                 "{}: theme file is too large (limit is {MAX_THEME_BYTES} bytes)",
@@ -173,7 +181,10 @@ impl Theme {
             )));
         }
 
-        let ini = Ini::load_from_str(&raw)
+        // A byte-order mark glues itself to the first header, as in
+        // `config.rs`.
+        let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let ini = Ini::load_from_str(text)
             .map_err(|e| BlinkError::config(format!("{}: {e}", path.display())))?;
         let s = ini.section(Some("colors")).ok_or_else(|| {
             BlinkError::config(format!("{}: missing [colors] section", path.display()))
@@ -813,6 +824,13 @@ mod tests {
 
         let e = Theme::load("typo").unwrap_err().to_string();
         assert!(e.contains("bad color for `bg`"), "{e}");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let _home = paths::test_home();
+        write_user("mine", "\u{FEFF}[colors]\nbg = 010203\n");
+        assert_eq!(Theme::load_rgb("mine").unwrap().bg, Color::Rgb(1, 2, 3));
     }
 
     // -- startup fallback ---------------------------------------------------

@@ -237,11 +237,11 @@ macro_rules! delegate_ftp_transport {
             }
 
             async fn close(&mut self) -> $crate::error::Result<()> {
-                // `quit` has no deadline, and a server that stalled a call
-                // may never answer it: the dispatcher closes a failed job's
-                // connection, and would wait on that server forever.
+                // A server that stalled a call won't answer this either, so
+                // it isn't asked; any other gets the usual deadline.
                 if !self.broken {
-                    let _ = self.stream.quit().await;
+                    let _ = $crate::transport::ftp_impl::timed_ftp("quit", "", self.stream.quit())
+                        .await;
                 }
                 Ok(())
             }
@@ -724,9 +724,13 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
     // Only now, with the transfer open: made first, a download that then
     // failed (no such file, refused) left an empty folder behind.
     if let Some(parent) = local_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| BlinkError::local_io("create folder", parent, &e))?;
     }
-    let mut local = super::open_part(&lease, &part, offset).await?;
+    let mut local = super::open_part(&lease, &part, offset)
+        .await
+        .map_err(|e| BlinkError::local_io("open", &part, &e))?;
     // Identify the partial before writing to it — see the SFTP path.
     super::write_part_meta(local_path, remote_path, stamp, origin).await;
 
@@ -870,7 +874,10 @@ async fn ftp_store<T: TokioTlsStream + Send>(
     let mut buf = vec![0u8; 64 * 1024];
     let mut done: u64 = 0;
     loop {
-        let n = local.read(&mut buf).await?;
+        let n = local
+            .read(&mut buf)
+            .await
+            .map_err(|e| BlinkError::local_io("read", local_path, &e))?;
         if n == 0 {
             break;
         }

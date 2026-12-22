@@ -670,7 +670,10 @@ impl Checkpoint {
             Ok(()) => Ok(()),
             // Already gone — that's fine.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(BlinkError::from(e)),
+            Err(e) => Err(BlinkError::other(format!(
+                "could not remove {}: {e}",
+                path.display()
+            ))),
         }
     }
 
@@ -695,7 +698,13 @@ impl Checkpoint {
         self.session == session && self.origin.as_deref() == Some(origin) && self.kind == kind
     }
 
+    /// Read the checkpoint at `path`; `None` if there is no such file.
     pub fn load_from(path: &Path) -> Result<Option<Self>> {
+        Self::read_from(path).map_err(|e| BlinkError::other(format!("{}: {e}", path.display())))
+    }
+
+    /// [`Self::load_from`], its errors not naming the file.
+    fn read_from(path: &Path) -> Result<Option<Self>> {
         // Open the file, treating NotFound as "no checkpoint" rather than an
         // error. This eliminates the TOCTOU race of exists()-then-read().
         let file = match std::fs::File::open(path) {
@@ -1068,8 +1077,16 @@ pub fn rename_session(old: &str, new: &str, origin: &str) -> RenameOutcome {
     }
     for kind in [CheckpointKind::Download, CheckpointKind::Upload] {
         match rename_one(old, new, origin, kind) {
-            Ok(true) => outcome.moved.push(kind),
-            Ok(false) => {}
+            Ok(Moved::Yes) => outcome.moved.push(kind),
+            Ok(Moved::Copied(e)) => {
+                outcome.moved.push(kind);
+                outcome.failures.push(format!(
+                    "the {} checkpoint is now under `{new}`, but its old file is \
+                     still there, so `{old}` would offer the same batch: {e}",
+                    kind.as_str()
+                ));
+            }
+            Ok(Moved::Nothing) => {}
             Err(e) => outcome.failures.push(format!(
                 "could not move the {} checkpoint to `{new}`: {e}",
                 kind.as_str()
@@ -1088,17 +1105,25 @@ pub struct RenameOutcome {
     pub failures: Vec<String>,
 }
 
-/// [`rename_session`] for one direction. `false` when `old` has no
-/// checkpoint to move.
+/// What [`rename_one`] did.
+enum Moved {
+    /// `old` has no checkpoint to move.
+    Nothing,
+    Yes,
+    /// Written under the new name, but the old file couldn't be removed.
+    Copied(BlinkError),
+}
+
+/// [`rename_session`] for one direction.
 ///
 /// Both names' locks are held throughout; another blink holding either
 /// means its batch is using that file, and it isn't moved from under it.
-fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Result<bool> {
+fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Result<Moved> {
     let in_use = || BlinkError::other("another blink is using it");
     let _old_lock = StoreLock::try_take(old, origin, kind)?.ok_or_else(in_use)?;
     let _new_lock = StoreLock::try_take(new, origin, kind)?.ok_or_else(in_use)?;
     let Some(mut cp) = Checkpoint::load(old, origin, kind)? else {
-        return Ok(false);
+        return Ok(Moved::Nothing);
     };
     // Unreadable is an error here, not "absent": writing over it would
     // destroy whatever it holds.
@@ -1107,8 +1132,10 @@ fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Resul
     }
     cp.session = new.to_string();
     cp.flush()?;
-    Checkpoint::remove(old, origin, kind)?;
-    Ok(true)
+    Ok(match Checkpoint::remove(old, origin, kind) {
+        Ok(()) => Moved::Yes,
+        Err(e) => Moved::Copied(e),
+    })
 }
 
 /// Whether a checkpoint write is owed right now.
@@ -1231,9 +1258,13 @@ fn remove_orphan_parts(cp: &Checkpoint) -> DiscardOutcome {
             Ok(()) => outcome.parts_removed += 1,
             // Not there is the normal case — the job may never have started.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => outcome
-                .failures
-                .push(format!("could not remove {}: {e}", part.display())),
+            // The partial is still there, so what it is stays on record.
+            Err(e) => {
+                outcome
+                    .failures
+                    .push(format!("could not remove {}: {e}", part.display()));
+                continue;
+            }
         }
         // The provenance sidecar describes the partial we just deleted;
         // leaving it behind would strand a file nothing refers to.
@@ -1493,7 +1524,8 @@ pub fn list_and_clean(clean: bool, force: bool) -> Result<()> {
 
     for path in &entries {
         let in_use = in_use_elsewhere(path);
-        let cp = match Checkpoint::load_from(path) {
+        // The messages below name the file themselves.
+        let cp = match Checkpoint::read_from(path) {
             Ok(Some(cp)) => cp,
             Ok(None) => continue,
             // `--force` promises every file. One it can't read names no
