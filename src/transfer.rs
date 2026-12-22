@@ -49,6 +49,14 @@ pub enum TransferState {
     Active,
     Complete,
     Failed(String),
+    Cancelled,
+}
+
+impl TransferState {
+    /// Whether the job has ended, however it did.
+    fn is_final(&self) -> bool {
+        matches!(self, Self::Complete | Self::Failed(_) | Self::Cancelled)
+    }
 }
 
 /// What happened to the queue. A job's events carry the job as it was at
@@ -59,7 +67,7 @@ pub enum TransferState {
 pub enum TransferEvent {
     Started(TransferJob),
     /// Progress signal: a transfer made forward progress.
-    /// The UI reads actual byte counts from [`TransferManager::snapshot`].
+    /// The UI reads actual byte counts from [`TransferManager::listed_jobs`].
     Progress,
     Complete(TransferJob),
     Failed {
@@ -279,7 +287,7 @@ impl Inner {
         let j = &mut self.jobs[idx];
         let was_pending = j.state == TransferState::Pending;
         let was_live = matches!(j.state, TransferState::Pending | TransferState::Active);
-        let ends = matches!(state, TransferState::Complete | TransferState::Failed(_));
+        let ends = state.is_final();
         j.state = state;
         let (id, direction) = (j.id, j.direction);
         let key = destination_key(direction, &j.remote_path, &j.local_path);
@@ -308,9 +316,7 @@ impl Inner {
     /// the first one still Pending or Active: ids must stay consecutive.
     fn drop_old_finished(&mut self) {
         while self.jobs.len() > RETAINED_JOBS
-            && self.jobs.front().is_some_and(|j| {
-                matches!(j.state, TransferState::Complete | TransferState::Failed(_))
-            })
+            && self.jobs.front().is_some_and(|j| j.state.is_final())
         {
             self.jobs.pop_front();
             self.first_id += 1;
@@ -369,9 +375,9 @@ impl TransferManager {
         )
     }
 
-    /// Adjust concurrency at runtime. New jobs honour the new limit; running
+    /// Adjust concurrency at runtime, for tests. New jobs honour the new limit; running
     /// jobs are not interrupted.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_parallelism(&self, n: u8) {
         let n = n.clamp(1, crate::config::MAX_PARALLEL);
         self.inner.lock().parallelism = n;
@@ -395,9 +401,8 @@ impl TransferManager {
     ///
     /// Clones all of them, up to [`MAX_QUEUED_JOBS`] queued jobs and more.
     /// Render paths must NOT use this — see [`Self::listed_jobs`], which
-    /// clones only the rows drawn. Currently only the dispatcher tests need
-    /// the whole list (to assert every job reached a terminal state).
-    #[allow(dead_code)]
+    /// clones only the rows drawn. Only tests need the whole list.
+    #[cfg(test)]
     pub fn snapshot(&self) -> Vec<TransferJob> {
         self.inner.lock().jobs.iter().cloned().collect()
     }
@@ -562,7 +567,7 @@ impl TransferManager {
             let Some(idx) = inner.index_of(id) else {
                 return;
             };
-            let ends = matches!(state, TransferState::Complete | TransferState::Failed(_));
+            let ends = state.is_final();
             inner.set_state(idx, state.clone());
             let job = inner.jobs[idx].clone();
             if ends {
@@ -582,7 +587,11 @@ impl TransferManager {
                 self.wake();
                 let _ = self.events.send(TransferEvent::Failed { job, error });
             }
-            _ => {}
+            TransferState::Cancelled => {
+                self.wake();
+                let _ = self.events.send(TransferEvent::Cancelled(job));
+            }
+            TransferState::Pending => {}
         }
     }
 
@@ -607,17 +616,6 @@ impl TransferManager {
             }
         }
         let _ = self.events.send(TransferEvent::Progress);
-    }
-
-    #[allow(dead_code)]
-    pub fn pending_jobs(&self) -> Vec<TransferJob> {
-        self.inner
-            .lock()
-            .jobs
-            .iter()
-            .filter(|j| j.state == TransferState::Pending)
-            .cloned()
-            .collect()
     }
 
     /// Snapshot of only the jobs currently running, for tests. The
@@ -801,8 +799,8 @@ impl TransferManager {
     }
 
     /// Cancel a transfer by id, running or queued. A running one's worker is
-    /// aborted at its next `.await` point; either is marked failed with a
-    /// "cancelled" reason. No-op if the job has already ended.
+    /// aborted at its next `.await` point; either is marked
+    /// [`TransferState::Cancelled`]. No-op if the job has already ended.
     ///
     /// Cancellation may leave a partial file on disk for downloads in flight.
     ///
@@ -850,7 +848,7 @@ impl TransferManager {
         select: impl Fn(&TransferJob) -> bool,
         pending_too: bool,
     ) -> (usize, usize) {
-        let cancelled = TransferState::Failed("cancelled".into());
+        let cancelled = TransferState::Cancelled;
         let mut handles = Vec::new();
         let mut ended = Vec::new();
         let (mut active_n, mut pending_n) = (0, 0);
@@ -1192,7 +1190,7 @@ mod tests {
         let b = m.enqueue_mkdir("/b".into()).unwrap();
         let c = m.enqueue_mkdir("/c".into()).unwrap();
         assert_eq!(m.take_next_pending().unwrap().id, a);
-        m.mark(b, TransferState::Failed("cancelled".into()));
+        m.mark(b, TransferState::Cancelled);
         assert_eq!(m.take_next_pending().unwrap().id, c);
         assert!(m.take_next_pending().is_none());
         let d = m.enqueue_mkdir("/d".into()).unwrap();
@@ -1353,10 +1351,7 @@ mod tests {
         assert_eq!(m.cancel_all(), (1, 1));
         assert_eq!(m.job(done).unwrap().state, TransferState::Complete);
         for id in [running, queued] {
-            assert_eq!(
-                m.job(id).unwrap().state,
-                TransferState::Failed("cancelled".into())
-            );
+            assert_eq!(m.job(id).unwrap().state, TransferState::Cancelled);
         }
     }
 
@@ -1371,10 +1366,7 @@ mod tests {
         let id = m.enqueue_mkdir("/a".into()).unwrap();
         m.take_next_pending();
         assert!(m.cancel(id), "a started job can be cancelled");
-        assert_eq!(
-            m.job(id).unwrap().state,
-            TransferState::Failed("cancelled".into())
-        );
+        assert_eq!(m.job(id).unwrap().state, TransferState::Cancelled);
 
         let worker = tokio::spawn(std::future::pending::<()>());
         m.register_active(id, worker.abort_handle());

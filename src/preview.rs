@@ -122,8 +122,9 @@ fn detect_explained_from(
 #[derive(Debug)]
 pub enum PreviewError {
     /// The decoded image would need more memory than the viewer allows,
-    /// known from its header before any pixel buffer was allocated. Distinct from a decode failure: the file may be
-    /// fine, just bigger than the viewer takes.
+    /// known from its header before any pixel buffer was allocated. Distinct
+    /// from a decode failure: the file may be fine, just bigger than the
+    /// viewer takes.
     TooLarge,
     /// `image::ImageReader::decode` failed — bad bytes, unsupported codec,
     /// truncated download, etc. The message is the decoder's own, not

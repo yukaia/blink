@@ -196,10 +196,10 @@ impl App {
         let Some(current) = self.current_session.as_mut() else {
             return Ok(());
         };
-        current.theme = Some(theme.to_string());
         let mut on_disk = crate::session::Session::load_from(&current.path()?)?;
         on_disk.theme = Some(theme.to_string());
         on_disk.save()?;
+        current.theme = Some(theme.to_string());
         if let Some(listed) = self.sessions.iter_mut().find(|s| s.name == on_disk.name) {
             listed.theme = Some(theme.to_string());
         }
@@ -423,7 +423,7 @@ mod tests {
 
         assert!(matches!(
             manager(&a).job(id).unwrap().state,
-            TransferState::Failed(_)
+            TransferState::Cancelled
         ));
         assert!(manager(&a).active_jobs().is_empty());
         assert!(logged(&a, "cancelled: one.bin"));
@@ -474,7 +474,7 @@ mod tests {
 
         for id in in_batch {
             assert!(
-                matches!(manager(&a).job(id).unwrap().state, TransferState::Failed(_)),
+                matches!(manager(&a).job(id).unwrap().state, TransferState::Cancelled),
                 "job {id}"
             );
         }
@@ -627,6 +627,22 @@ mod tests {
             "config.ini isn't written"
         );
         assert!(logged(&a, "for session work"), "{:?}", a.log);
+    }
+
+    /// The session in memory went on to name a theme its file didn't.
+    #[test]
+    fn a_session_theme_that_cant_be_saved_is_not_kept_as_the_sessions() {
+        let _home = paths::test_home();
+        let names = Theme::list_all_names();
+        let mut a = connected_with_session_theme(&names);
+        std::fs::remove_file(a.current_session.as_ref().unwrap().path().unwrap()).unwrap();
+
+        a.handle_key(press(KeyCode::Char('t')));
+
+        assert_eq!(
+            a.current_session.unwrap().theme.as_deref(),
+            Some(names[0].as_str())
+        );
     }
 
     /// A session without its own theme leaves `t` to the default, as on

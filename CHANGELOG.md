@@ -298,6 +298,25 @@ the git history for those.
 
 ### Fixed
 
+- **An FTP upload replacing a file stops when the server goes quiet**, and
+  is retried on a new connection. It carried on over the old one, reading
+  late replies as answers to later commands.
+- **Symlinked session files and `known_hosts` are written through to their
+  target**, as `config.ini` already was. Saving a session, or
+  `blink known-hosts remove`, replaced the link with a plain file.
+- **Disconnecting closes the browsing connection** properly rather than
+  dropping it.
+- **A recursive FTP delete says when unreadable entries are why a folder
+  couldn't be removed**, not just that it isn't empty.
+- **IPv6 hosts are bracketed everywhere** `user@host:port` is shown.
+- **The changed-host-key warning quotes its `known-hosts remove` command**
+  where the host needs it, such as one with a `*` or a space.
+- **Leaving the TUI undoes all it can** when one step fails: paste mode
+  could be left on and the cursor hidden.
+- **`blink checkpoints --clean` can't leave two blinks sharing a
+  checkpoint** by removing a lock file one was just taking.
+- **A bad `blink connect` URL** is described in the URL's own terms, not as
+  a session file's field.
 - **`kill` and a closed terminal end blink cleanly** (SIGTERM, SIGHUP).
   They left the shell in raw mode on the alternate screen, and lost the
   last moments of a batch's checkpoint.

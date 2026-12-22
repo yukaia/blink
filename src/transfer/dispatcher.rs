@@ -63,7 +63,7 @@ const POOL_IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// dropped, which closes the socket). Quitting waited on it: an idle FTP
 /// connection to a server that vanished without a reset waited for a
 /// `QUIT` reply until TCP gave up, about 15 minutes on Linux.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Close `transport` politely, but give up after [`CLOSE_TIMEOUT`].
 async fn close_within(mut transport: Box<dyn Transport>) {

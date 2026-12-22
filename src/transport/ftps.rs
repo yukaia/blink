@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{BlinkError, Result};
 use crate::session::Session;
-use crate::transport::sftp::{HOST_KEY_DECISION_TIMEOUT, HostKeyDecision};
+use crate::transport::HostKeyDecision;
 use crate::tui::event::{AppEvent, TrustSubject};
 
 use super::{NewCertPin, UserWait, ftp_impl};
@@ -104,7 +104,7 @@ async fn ask_to_pin(
     let host = ftp_impl::host_port(&session.host, session.port);
     let event = AppEvent::HostKeyUnknown {
         subject: TrustSubject::FtpsCertificate,
-        host,
+        host: host.clone(),
         key_type: "TLS certificate, SHA-256".to_string(),
         fingerprint: colon_hex(sha256),
         decision_tx,
@@ -113,13 +113,7 @@ async fn ask_to_pin(
     if prompt.app_event_tx.send(event).is_err() {
         return Err(rejected());
     }
-    let decision = {
-        let _waiting = prompt.user_wait.waiting();
-        match tokio::time::timeout(HOST_KEY_DECISION_TIMEOUT, decision_rx).await {
-            Ok(d) => d.unwrap_or(HostKeyDecision::Reject),
-            Err(_) => HostKeyDecision::Reject,
-        }
-    };
+    let decision = super::await_trust_decision(&host, decision_rx, prompt.user_wait).await;
     let save = match decision {
         HostKeyDecision::AcceptAndSave => true,
         HostKeyDecision::AcceptOnce => false,
@@ -504,7 +498,7 @@ mod pinning {
 mod tests {
     use super::{CertPrompt, ask_to_pin, colon_hex, pinned_session};
     use crate::session::{AuthMethod, Protocol, Session};
-    use crate::transport::sftp::HostKeyDecision;
+    use crate::transport::HostKeyDecision;
     use crate::transport::{NewCertPin, UserWait};
     use crate::tui::event::{AppEvent, TrustSubject};
 
@@ -641,7 +635,7 @@ mod integration {
     use super::super::ftps_test_certs as certs;
     use super::{FtpsTransport, colon_hex};
     use crate::session::{AuthMethod, Protocol, Session};
-    use crate::transport::sftp::HostKeyDecision;
+    use crate::transport::HostKeyDecision;
     use crate::transport::{NewCertPin, Transport, UserWait};
     use crate::tui::event::{AppEvent, TrustSubject};
 

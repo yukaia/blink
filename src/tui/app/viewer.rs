@@ -312,17 +312,15 @@ pub(crate) fn text_scroll_limit(lines: usize, rows: usize) -> usize {
 }
 
 /// The cells an image is drawn into for a terminal of size `full`: the
-/// viewer modal less its border and the hint strip, as `views::viewer`
-/// lays it out. `None` when nothing fits.
+/// viewer's body. `None` when nothing fits.
 fn image_area(full: Rect) -> Option<ImageArea> {
-    let modal = crate::tui::views::centered_rect(85, 85, full);
-    let area = ImageArea {
-        x: modal.x.saturating_add(1),
-        y: modal.y.saturating_add(1),
-        w: modal.width.saturating_sub(2),
-        h: modal.height.saturating_sub(2).saturating_sub(1),
-    };
-    (area.w > 0 && area.h > 0).then_some(area)
+    let body = crate::tui::views::viewer::body_rect(full);
+    (body.width > 0 && body.height > 0).then_some(ImageArea {
+        x: body.x,
+        y: body.y,
+        w: body.width,
+        h: body.height,
+    })
 }
 
 /// Why a remote file shouldn't be fetched for the viewer, if it shouldn't,
@@ -748,7 +746,7 @@ mod tests {
     };
 
     /// The image is drawn on top of the cells the viewer leaves blank for
-    /// it; the two layouts are computed separately and must agree.
+    /// it, so the two must agree.
     #[test]
     fn the_image_area_is_the_viewers_body() {
         let a = viewing_image(ImageRender::default());

@@ -214,7 +214,7 @@ pub enum AppEvent {
     /// A connect met a server identity it has no record of (an SSH host key
     /// not in known_hosts, or an FTPS certificate with no pin) and needs the
     /// user to decide whether to trust it. The `decision_tx` sender must be
-    /// resolved (by sending a [`crate::transport::sftp::HostKeyDecision`])
+    /// resolved (by sending a [`crate::transport::HostKeyDecision`])
     /// before the connect task can proceed.
     HostKeyUnknown {
         /// What is being trusted, which sets the prompt's wording.
@@ -231,7 +231,7 @@ pub enum AppEvent {
         /// colon-separated hex (`AB:CD:…`, as `openssl x509 -fingerprint
         /// -sha256` prints it) for a certificate.
         fingerprint: String,
-        decision_tx: tokio::sync::oneshot::Sender<crate::transport::sftp::HostKeyDecision>,
+        decision_tx: tokio::sync::oneshot::Sender<crate::transport::HostKeyDecision>,
     },
 
     /// The server's host key does not match the stored one — hard reject.

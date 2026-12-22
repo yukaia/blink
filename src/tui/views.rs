@@ -66,7 +66,7 @@ pub(crate) fn render_modal(
     let width = lines
         .iter()
         .map(Line::width)
-        .chain(std::iter::once(title.chars().count()))
+        .chain(std::iter::once(Span::raw(title).width()))
         .max()
         .unwrap_or(0);
     // A column of space either side, so a line the modal widened to fit
@@ -100,7 +100,18 @@ pub(crate) fn shown(s: &str) -> String {
 /// `user@host:port` for `s`, made safe by [`shown`]. Every view that names
 /// a connection goes through this, so none can show it raw.
 pub(crate) fn session_target(s: &crate::session::Session) -> String {
-    shown(&format!("{}@{}:{}", s.username, s.host, s.port))
+    shown(&s.target())
+}
+
+/// `s` as one argument of a shell command to copy: quoted unless it is made
+/// only of characters no shell treats specially.
+fn shell_arg(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-:%".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 /// `text` padded with spaces to `width` terminal columns, by display width
@@ -595,10 +606,11 @@ fn cancellation_warning(active: usize, pending: usize) -> Option<String> {
 /// does; it used to have a colour of its own, as if it were a different
 /// kind of connection.
 pub(crate) fn protocol_style(protocol: &Protocol, theme: &crate::theme::Theme) -> Style {
-    match protocol {
-        Protocol::Sftp | Protocol::Scp | Protocol::Ftps => Style::default().fg(theme.success),
-        Protocol::Ftp => Style::default().fg(theme.warning),
-    }
+    Style::default().fg(if protocol.is_cleartext() {
+        theme.warning
+    } else {
+        theme.success
+    })
 }
 
 #[cfg(test)]
@@ -932,9 +944,28 @@ pub mod viewer {
     use super::*;
     use crate::tui::state::ViewerKind;
 
+    fn modal_rect(full: Rect) -> Rect {
+        super::centered_rect(85, 85, full)
+    }
+
+    /// Where the file itself is drawn on a terminal of size `full`: the
+    /// modal less its border and the hint strip on its bottom row. Shared
+    /// with `App::after_draw`, which draws an image over it.
+    pub(crate) fn body_rect(full: Rect) -> Rect {
+        let inner = Block::default()
+            .borders(Borders::ALL)
+            .inner(modal_rect(full));
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        )
+    }
+
     pub fn render(f: &mut Frame, app: &App) {
         let area = f.area();
-        let modal = super::centered_rect(85, 85, area);
+        let modal = modal_rect(area);
 
         let viewer = match app.viewer.as_ref() {
             Some(v) => v,
@@ -963,13 +994,7 @@ pub mod viewer {
         let inner = block.inner(modal);
         f.render_widget(block, modal);
 
-        // Reserve the bottom row for the hint strip.
-        let body = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
+        let body = body_rect(area);
         app.hit.set(|a| a.viewer_body = Some(body));
         let hint = Rect::new(
             inner.x,
@@ -1142,10 +1167,6 @@ pub mod new_session {
         super::render_modal(f, " new connection ", app.theme.border_active, 64, lines);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Save current session (overlay over Main)
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Offer to save an ad-hoc connection (overlay over Main)
@@ -1342,6 +1363,10 @@ pub mod offer_resume_checkpoint {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Save current session (overlay over Main)
+// ---------------------------------------------------------------------------
 
 pub mod save_session {
     use super::*;
@@ -1809,7 +1834,7 @@ pub mod edit_session {
         let mut parallel_spans = vec![
             Span::raw("  "),
             Span::styled(format!("{:<12}", "parallel:"), dim),
-            Span::styled(form.parallel.clone(), fg),
+            Span::styled(super::shown(&form.parallel), fg),
         ];
         if parallel_focused {
             parallel_spans.push(Span::styled("█", cursor));
@@ -2048,16 +2073,11 @@ pub mod search {
             Pane::Remote => "remote",
             _ => "?",
         };
-        let visible_count = match app.search_target {
-            Pane::Local => app.local.entries.len(),
-            Pane::Remote => app.remote.entries.len(),
-            _ => 0,
-        };
-        // Subtract one for the always-retained ".." entry where applicable.
+        // Not counting the always-retained "..".
         let match_count = match app.search_target {
             Pane::Local => app.local.entries.iter().filter(|e| !e.is_parent()).count(),
             Pane::Remote => app.remote.entries.iter().filter(|e| !e.is_parent()).count(),
-            _ => visible_count,
+            _ => 0,
         };
 
         let bar_style = Style::default().bg(app.theme.cursor_bg).fg(app.theme.fg);
@@ -2293,7 +2313,7 @@ pub mod host_key_changed {
         // a key that forgets the stored fingerprint from inside it would turn
         // the warning into a dismiss button. Same posture as OpenSSH pointing
         // at `ssh-keygen -R` rather than offering to do it for you.
-        let lookup_host = super::shown(&info.lookup_host);
+        let lookup_host = super::shell_arg(&super::shown(&info.lookup_host));
         let remove_cmd = if info.lookup_port == 22 {
             format!("blink known-hosts remove {lookup_host}")
         } else {
@@ -3340,7 +3360,10 @@ mod render_tests {
         cases.push((
             "host key changed",
             a,
-            vec!["Host:          h .example", "known-hosts remove h .example"],
+            vec![
+                "Host:          h .example",
+                "known-hosts remove 'h .example'",
+            ],
         ));
 
         let failures: Vec<String> = cases
@@ -3352,6 +3375,28 @@ mod render_tests {
             })
             .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    /// `me@::1:2222` can't be told from a host `::1:2222` with no port.
+    #[test]
+    fn a_session_target_brackets_an_ipv6_host() {
+        assert_eq!(
+            crate::tui::views::session_target(&session("sftp://me@[::1]:2222")),
+            "me@[::1]:2222"
+        );
+    }
+
+    /// Measured in characters, a title of wide ones was cut short.
+    #[test]
+    fn a_modal_is_wide_enough_for_a_title_of_wide_characters() {
+        let title = "日".repeat(30);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+        t.draw(|f| {
+            crate::tui::views::render_modal(f, &title, ratatui::style::Color::Red, 10, vec![])
+        })
+        .unwrap();
+        let drawn = text_of(t.backend().buffer()).matches('日').count();
+        assert_eq!(drawn, 30);
     }
 
     /// The name column is padded by display width: a name of wide

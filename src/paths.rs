@@ -538,6 +538,9 @@ pub fn hashed_file_name(name: &str, hash: &[u8; 32], suffix: &str) -> String {
 /// sits at the name, a link included, is never written through. On failure
 /// the temp file is removed, and `path` is left as it was.
 ///
+/// A symlink at `path` is written through to its target: dotfiles keep it,
+/// where renaming over it left a plain file cut off from them.
+///
 /// On Unix the file is created `0600`. It used to take the umask's default
 /// (typically `0644`), private only for as long as its folder was — and
 /// since every save is a new file, a `chmod 600` lasted until the next one.
@@ -546,6 +549,7 @@ pub fn atomic_write(
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
+    let path = &write_target(path)?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = temp_path(
         path,
@@ -553,6 +557,28 @@ pub fn atomic_write(
         NEXT.fetch_add(1, Ordering::Relaxed),
     );
     atomic_write_via(path, &tmp, write, sync_parent_dir)
+}
+
+/// The file a write to `path` should go to: `path`, or if it's a symlink
+/// (a chain of them, even a dangling one), what it points at.
+fn write_target(path: &Path) -> Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&p)?;
+                p = match p.parent() {
+                    Some(dir) if link.is_relative() => dir.join(link),
+                    _ => link,
+                };
+            }
+            _ => return Ok(p),
+        }
+    }
+    Err(BlinkError::other(format!(
+        "{}: too many levels of symbolic links",
+        path.display()
+    )))
 }
 
 /// The temp name for one [`atomic_write`] of `path`: `.{name}.{pid}.{n}.tmp`,

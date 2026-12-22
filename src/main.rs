@@ -362,18 +362,11 @@ fn list_sessions(out: &mut impl Write, err: &mut impl Write) -> Result<()> {
         .max(14);
     for (s, name) in listing.sessions.iter().zip(&names) {
         let pad = " ".repeat(width - Span::raw(name.as_str()).width());
-        let host = sanitize_display(&s.host);
-        let host = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.into_owned()
-        };
         writeln!(
             out,
-            "{name}{pad}  {:<6}  {}@{host}:{}",
+            "{name}{pad}  {:<6}  {}",
             s.protocol.as_str(),
-            sanitize_display(&s.username),
-            s.port,
+            sanitize_display(&s.target()),
         )?;
     }
     // A session file that won't load is otherwise invisible: it just doesn't
