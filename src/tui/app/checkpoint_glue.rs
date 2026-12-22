@@ -358,6 +358,12 @@ impl App {
                 return;
             }
         };
+        // An unfinished entry for something this plan does again is settled by
+        // it. Left pending, a failed file transferred anew by hand was
+        // transferred once more on the next resume, over whatever had become
+        // of it since, with no overwrite prompt. None of these is a file
+        // still live: those were dropped from the plan above.
+        cp.supersede_before(base, checkpoint_job_target);
         // Persist the whole plan before any I/O starts, so a kill during the
         // first transfer still leaves something to resume. Unconditional
         // rather than debounced: there is nothing to coalesce yet.
@@ -720,6 +726,13 @@ impl App {
         kept
     }
 
+    /// Whether a job of `kind` is still queued, running or waiting for room
+    /// in the queue.
+    pub(super) fn has_unfinished_jobs(&self, kind: CheckpointKind) -> bool {
+        self.waiting_jobs.get(&kind).is_some_and(|q| !q.is_empty())
+            || self.checkpoint_job_map.values().any(|(k, _)| *k == kind)
+    }
+
     /// Dispatch a *resumed* plan: load the checkpoint for `kind`, skip jobs
     /// already done or cancelled, and enqueue only the remaining ones.
     ///
@@ -741,11 +754,7 @@ impl App {
         // flight. Not "while the checkpoint has entries left": a failed
         // job's entry stays there to be retried, and counting it refused
         // the retry until the next connect.
-        let in_flight = self.checkpoint_job_map.values().any(|(k, _)| *k == ck_kind)
-            || self
-                .waiting_jobs
-                .get(&ck_kind)
-                .is_some_and(|q| !q.is_empty());
+        let in_flight = self.has_unfinished_jobs(ck_kind);
         if in_flight {
             self.push_log(
                 LogLevel::Warn,
@@ -932,6 +941,16 @@ fn checkpoint_job_destination(job: &CheckpointJob) -> Option<(Direction, String)
             remote_path,
             ..
         } => destination_key(Direction::Upload, remote_path, local_path),
+    }
+}
+
+/// What a checkpoint entry makes: a file's destination, or a folder's path.
+fn checkpoint_job_target(job: &CheckpointJob) -> Option<(Direction, String)> {
+    match job {
+        CheckpointJob::Mkdir { remote_path, .. } => {
+            Some((Direction::CreateDir, remote_path.clone()))
+        }
+        _ => checkpoint_job_destination(job),
     }
 }
 

@@ -759,6 +759,7 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
         .sync_all()
         .await
         .map_err(|e| BlinkError::transport(format!("sync {}: {e}", part.display())))?;
+    let owner = local.owner();
     drop(local);
 
     // Every early `?` above drops `reader` unfinished, and that is safe: a
@@ -788,7 +789,7 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
 
     // Only rename once the server confirmed the transfer; otherwise a
     // truncated response could leave a corrupted "complete" file in place.
-    super::finish_download(&lease, &part, local_path, done).await?;
+    super::finish_download(&lease, owner, &part, local_path, done).await?;
 
     Ok(())
 }

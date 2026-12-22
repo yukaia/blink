@@ -927,15 +927,24 @@ impl App {
                 // proves it is this file's and starts over otherwise, and
                 // mkdir is idempotent.
                 //
-                // Force-flush here so the most recent batch of Done marks
-                // hits disk: the user is likely to react to the failure by
-                // killing or quitting blink, and we don't want them losing
-                // a debounce-window of completed-job state.
-                if let Some((kind, _)) = failed_entry
-                    && let Some(cp) = self.active_checkpoints.get_mut(&kind)
-                    && let Err(e) = cp.flush()
-                {
-                    tracing::warn!(id, "checkpoint flush after failure failed: {e}");
+                // The marks held back are written at once only when this was
+                // the batch's last job, as no later mark would write them.
+                // Written at every failure, the whole checkpoint each time
+                // on this thread, a large batch whose every job fails (a
+                // full disk) froze the interface. A mark lost to a kill only
+                // means that job is redone.
+                if let Some((kind, _)) = failed_entry {
+                    let batch_over = !self.has_unfinished_jobs(kind);
+                    if let Some(cp) = self.active_checkpoints.get_mut(&kind) {
+                        let written = if batch_over {
+                            cp.flush()
+                        } else {
+                            cp.flush_if_due()
+                        };
+                        if let Err(e) = written {
+                            tracing::warn!(id, "checkpoint flush after failure failed: {e}");
+                        }
+                    }
                 }
 
                 self.push_log(

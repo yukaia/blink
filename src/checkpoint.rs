@@ -607,6 +607,26 @@ impl Checkpoint {
         Ok(base)
     }
 
+    /// Mark cancelled every unfinished job before `base` that makes the same
+    /// thing, by `target`, as a job from `base` on. In memory only.
+    pub fn supersede_before<K: Eq + std::hash::Hash>(
+        &mut self,
+        base: usize,
+        target: impl Fn(&CheckpointJob) -> Option<K>,
+    ) {
+        let (older, newer) = self.jobs.split_at_mut(base);
+        if !older.iter().any(CheckpointJob::needs_resume) {
+            return;
+        }
+        let redone: std::collections::HashSet<K> = newer.iter().filter_map(&target).collect();
+        for job in older.iter_mut().filter(|j| j.needs_resume()) {
+            if target(job).is_some_and(|t| redone.contains(&t)) {
+                job.mark_cancelled();
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Mark a job as cancelled in memory. See [`Self::mark_in_progress`].
     pub fn mark_cancelled(&mut self, job_index: usize) {
         match self.jobs.get_mut(job_index) {

@@ -1695,8 +1695,9 @@ impl Transport for SftpTransport {
         // simpler when the source is closed.
         local.flush().await?;
         local.sync_all().await?;
+        let owner = local.owner();
         drop(local);
-        super::finish_download(&lease, &part, local_path, done).await?;
+        super::finish_download(&lease, owner, &part, local_path, done).await?;
         Ok(())
     }
 
@@ -3894,6 +3895,30 @@ mod integration {
             matches!(err, crate::error::BlinkError::Disconnected(_)),
             "{err:?}"
         );
+    }
+
+    /// Some mounts (sshfs, NFS with `all_squash`) report the files a user
+    /// creates as another's. Every download there was fetched whole and then
+    /// refused as someone else's file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_lands_on_a_mount_that_reports_another_owner() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/f.bin".to_string(), b"data".to_vec());
+        let (port, _c) = start_server(store).await;
+        let mut transport = connect(port).await;
+        let home = crate::paths::test_home();
+        let local = home.path().join("f.bin");
+
+        crate::transport::EFFECTIVE_UID.set(Some(rustix::process::geteuid().as_raw() + 1));
+        let result = transport.download("/f.bin", &local, None).await;
+        crate::transport::EFFECTIVE_UID.set(None);
+
+        result.unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"data");
     }
 
     /// As above, for an upload.

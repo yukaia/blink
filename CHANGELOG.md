@@ -298,6 +298,16 @@ the git history for those.
 
 ### Fixed
 
+- **A broken `dracula.ini` in the themes folder no longer crashes blink at
+  startup.** It shadows the built-in theme blink falls back to, so the
+  fallback failed too. The built-in is now used, with a warning.
+- **Downloads work on mounts that report another owner** for the files you
+  create, such as sshfs without id mapping or NFS with `all_squash`. Each
+  one was fetched whole, then refused as a file blink didn't write.
+- **A failed file you transfer again yourself is no longer redone by `r` /
+  `R`** or the resume offer, which overwrote it without asking.
+- **A large batch whose every job fails** (a full disk) no longer freezes
+  the interface: the checkpoint was rewritten whole at each failure.
 - **A checkpoint that can't follow a rename no longer spoils another.**
   When the new name already had an unfinished batch for the same server
   and the move failed, finished files were marked done in that other

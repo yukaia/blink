@@ -314,15 +314,40 @@ fn ours(m: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        owned_single_file(
-            m.is_file(),
-            m.uid(),
-            m.nlink(),
-            rustix::process::geteuid().as_raw(),
-        )
+        owned_single_file(m.is_file(), m.uid(), m.nlink(), effective_uid())
     }
     #[cfg(not(unix))]
     {
+        m.is_file()
+    }
+}
+
+/// The owner the filesystem reports for `m`; always 0 off Unix, where
+/// [`ours`] doesn't compare owners either.
+fn owner_of(m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        m.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
+/// Whether `m`, found under a partial's name, can be the partial blink
+/// wrote: as [`ours`], but owned by `owner`, from [`PartFile::owner`].
+fn still_the_partial(m: &std::fs::Metadata, owner: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        owned_single_file(m.is_file(), m.uid(), m.nlink(), owner)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = owner;
         m.is_file()
     }
 }
@@ -406,9 +431,17 @@ pub(crate) async fn open_part(
     } else {
         opts.write(true).create_new(true);
     }
-    let file = opts.open(part).await?.into_std().await;
+    let file = opts.open(part).await?;
+    let owner = if offset > 0 {
+        // [`resume_offset`] took it as [`ours`], so it must still be.
+        effective_uid()
+    } else {
+        // Just created, so whoever the filesystem says owns it is blink.
+        owner_of(&file.metadata().await?)
+    };
     Ok(PartFile {
-        file: std::sync::Arc::new(file),
+        file: std::sync::Arc::new(file.into_std().await),
+        owner,
         lease: lease.clone(),
         pending: None,
     })
@@ -464,11 +497,20 @@ pub(crate) async fn lease_part(part: &Path) -> PartLease {
 /// the task that held it are long gone.
 pub(crate) struct PartFile {
     file: std::sync::Arc<std::fs::File>,
+    owner: u32,
     lease: PartLease,
     pending: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
 impl PartFile {
+    /// Who the partial must belong to when it goes into place, for
+    /// [`finish_download`]. Not always the user blink runs as: some mounts
+    /// (sshfs without id mapping, NFS with `all_squash`) report the files a
+    /// user creates as someone else's.
+    pub(crate) fn owner(&self) -> u32 {
+        self.owner
+    }
+
     /// Wait for the write in flight, if any, and return its result.
     async fn settle(&mut self) -> std::io::Result<()> {
         match self.pending.take() {
@@ -568,6 +610,7 @@ pub(crate) fn read_sidecar_blocking(path: &Path) -> std::io::Result<Vec<u8>> {
 /// would only fetch it again to the same state.
 pub(crate) async fn finish_download(
     _lease: &PartLease,
+    owner: u32,
     part: &Path,
     local_path: &Path,
     counted: u64,
@@ -575,8 +618,8 @@ pub(crate) async fn finish_download(
     let found = tokio::fs::symlink_metadata(part).await?;
     // Ours when opened, but in a shared folder without the sticky bit
     // another user can replace a file they don't own; what goes into place
-    // must still be the user's own. See [`resume_offset`].
-    if !ours(&found) {
+    // must still be the one blink wrote. See [`PartFile::owner`].
+    if !still_the_partial(&found, owner) {
         discard_partial(local_path).await;
         return Err(crate::error::BlinkError::transport(format!(
             "{}: the partial was replaced by a file blink didn't write",
@@ -638,7 +681,7 @@ pub(crate) async fn foreign_symlink(path: &Path) -> bool {
     }
 }
 
-/// The user blink runs as, for [`foreign_symlink`].
+/// The user blink runs as, for [`foreign_symlink`] and [`ours`].
 #[cfg(all(unix, not(test)))]
 fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
@@ -646,11 +689,18 @@ fn effective_uid() -> u32 {
 
 #[cfg(all(unix, test))]
 thread_local! {
-    /// Who a test's thread runs as, for [`foreign_symlink`]: set to another
-    /// id, the test's own symlinks look planted, since a test can't make
-    /// one for another user.
+    /// Who a test's thread runs as, for [`foreign_symlink`] and [`ours`]:
+    /// set to another id, the test's own symlinks look planted, since a test
+    /// can't make one for another user, and its files look as they do on a
+    /// mount that reports another owner.
     pub(crate) static EFFECTIVE_UID: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Unused off Unix, where owners aren't compared.
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
 }
 
 #[cfg(all(unix, test))]
@@ -1549,15 +1599,29 @@ mod tests {
         std::fs::write(&part, b"0123456789").unwrap();
 
         let lease = lease_part(&part).await;
-        let err = finish_download(&lease, &part, &local, 8)
-            .await
-            .expect_err("10 bytes on disk for 8 counted");
+        let err = finish_download(
+            &lease,
+            owner_of(&std::fs::symlink_metadata(&part).unwrap()),
+            &part,
+            &local,
+            8,
+        )
+        .await
+        .expect_err("10 bytes on disk for 8 counted");
         assert!(err.to_string().contains("10 bytes"), "{err}");
         assert!(!local.exists(), "nothing goes into place");
         assert!(!part.exists(), "and the partial can't be resumed from");
 
         std::fs::write(&part, b"01234567").unwrap();
-        finish_download(&lease, &part, &local, 8).await.unwrap();
+        finish_download(
+            &lease,
+            owner_of(&std::fs::symlink_metadata(&part).unwrap()),
+            &part,
+            &local,
+            8,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&local).unwrap(), b"01234567");
     }
 
@@ -2148,6 +2212,29 @@ mod tests {
             assert!(msg.contains(".blink-part"), "{msg}");
         }
 
+        /// A file of another owner than the partial blink wrote is refused,
+        /// and a partial continued rather than created must be the user's.
+        #[tokio::test]
+        async fn a_partial_that_changed_owner_is_not_put_in_place() {
+            let me = rustix::process::geteuid().as_raw();
+            let home = crate::paths::test_home();
+            let local = home.path().join("f.bin");
+            let part = part_path(&local);
+            std::fs::write(&part, b"01234567").unwrap();
+            let lease = lease_part(&part).await;
+
+            EFFECTIVE_UID.set(Some(me + 1));
+            let continued = open_part(&lease, &part, 8).await.unwrap().owner();
+            EFFECTIVE_UID.set(None);
+            assert_eq!(continued, me + 1, "not whoever owns what was opened");
+
+            let err = finish_download(&lease, continued, &part, &local, 8)
+                .await
+                .expect_err("another user's file");
+            assert!(err.to_string().contains("replaced"), "{err}");
+            assert!(!local.exists());
+        }
+
         /// What goes into place must still be the user's own file, not one
         /// put under the partial's name since.
         #[tokio::test]
@@ -2159,9 +2246,15 @@ mod tests {
             std::fs::hard_link(&part, home.path().join("second-name")).unwrap();
 
             let lease = lease_part(&part).await;
-            let err = finish_download(&lease, &part, &local, 8)
-                .await
-                .expect_err("not a file blink can vouch for");
+            let err = finish_download(
+                &lease,
+                owner_of(&std::fs::symlink_metadata(&part).unwrap()),
+                &part,
+                &local,
+                8,
+            )
+            .await
+            .expect_err("not a file blink can vouch for");
 
             assert!(err.to_string().contains("replaced"), "{err}");
             assert!(!local.exists());

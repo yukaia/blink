@@ -118,7 +118,8 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
   resume while a batch of that direction is still in flight (finish or
   cancel it first).
   Once a batch has finished, `r` / `R` re-queues just the files that failed,
-  without reconnecting.
+  without reconnecting. A failed file you transfer again yourself is not
+  re-queued.
   Connecting to a session that has an unfinished batch offers to resume it,
   with a summary of what is left. `[r]` resumes, `[d]` discards the
   checkpoint *and* the partial files it is the only record of — local
@@ -184,7 +185,9 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
   zero instead of risking a silently corrupt file. On Unix the partial and
   its sidecar must also be your own files with no other name (no hard
   links), so in a folder other users can write to, such as `/tmp`, no one
-  can plant a partial for a download to finish. A stale partial blink
+  can plant a partial for a download to finish. (On a mount that reports
+  your files as another user's, such as sshfs without id mapping, an
+  interrupted download therefore starts over.) A stale partial blink
   can't remove fails the download with its name.
 
 ### Sessions
