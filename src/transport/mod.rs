@@ -861,7 +861,8 @@ pub struct RemoteEntry {
     pub display_name: String,
     pub kind: EntryKind,
     pub size: u64,
-    /// Populated by SFTP/SCP; `None` for FTP (protocol doesn't report it in LIST).
+    /// Populated by SFTP/SCP; `None` for FTP, whose LIST dates have no
+    /// timezone and often no year, so blink doesn't read them.
     /// Not yet rendered in the file pane — reserved for a future column.
     #[allow(dead_code)]
     pub modified: Option<jiff::Timestamp>,
@@ -941,8 +942,9 @@ pub struct ProgressUpdate {
 }
 
 /// Maximum time allowed for `transport::open`: the TCP connect, then the SSH
-/// handshake, or the FTP greeting and any TLS upgrade, then the login. Shared between the TUI initial-connect path and the dispatcher's
-/// per-job connect path so both enforce the same deadline.
+/// handshake, or the FTP greeting and any TLS upgrade, then the login.
+/// Shared between the TUI initial-connect path and the dispatcher's per-job
+/// connect path so both enforce the same deadline.
 ///
 /// It bounds the network, not the user: time spent with a host-key prompt
 /// open does not count — see [`within_deadline_excluding_waits`].
@@ -970,6 +972,46 @@ impl UserWait {
     pub(crate) fn waiting(&self) -> UserWaitGuard<'_> {
         self.0.send_replace(true);
         UserWaitGuard(&self.0)
+    }
+}
+
+/// The user's response to a prompt about an unknown SSH host key or FTPS
+/// certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    /// Accept the key and save it to the known-hosts file.
+    AcceptAndSave,
+    /// Accept the key for this session only; do not persist.
+    AcceptOnce,
+    /// Reject the key; abort the connection.
+    Reject,
+}
+
+/// How long a host-key or certificate prompt waits for an answer before rejecting.
+///
+/// The connect deadline is paused meanwhile, so this is the user's whole
+/// allowance. Two minutes is OpenSSH's default `LoginGraceTime`: the server
+/// drops an unauthenticated connection after that, so waiting longer would
+/// only trade an honest "prompt timed out" for a confusing failure after the
+/// user finally answers.
+pub(crate) const HOST_KEY_DECISION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Wait for the user's answer to a trust prompt for `host`, with the connect
+/// deadline paused, but not past [`HOST_KEY_DECISION_TIMEOUT`]. No answer, or
+/// a prompt that went away, is a rejection.
+pub(crate) async fn await_trust_decision(
+    host: &str,
+    answer: tokio::sync::oneshot::Receiver<HostKeyDecision>,
+    user_wait: &UserWait,
+) -> HostKeyDecision {
+    let _waiting = user_wait.waiting();
+    match tokio::time::timeout(HOST_KEY_DECISION_TIMEOUT, answer).await {
+        Ok(d) => d.unwrap_or(HostKeyDecision::Reject),
+        Err(_) => {
+            tracing::warn!(host, "trust prompt timed out — rejecting");
+            HostKeyDecision::Reject
+        }
     }
 }
 
@@ -1281,6 +1323,8 @@ pub(crate) mod mock {
         probes: Arc<Mutex<Vec<String>>>,
         /// The paths uploaded with `upload_direct`, in order.
         direct_uploads: Arc<Mutex<Vec<String>>>,
+        /// How many times it has been closed.
+        closes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockTransport {
@@ -1293,7 +1337,14 @@ pub(crate) mod mock {
                 refuses_stores: false,
                 probes: Arc::default(),
                 direct_uploads: Arc::default(),
+                closes: Arc::default(),
             }
+        }
+
+        /// How many times it has been closed, shared.
+        #[allow(dead_code)]
+        pub fn closes(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            Arc::clone(&self.closes)
         }
 
         /// See `refuses_renames`.
@@ -1582,6 +1633,8 @@ pub(crate) mod mock {
         }
 
         async fn close(&mut self) -> Result<()> {
+            self.closes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }

@@ -246,7 +246,7 @@ impl App {
                 // why the connect failed, and the server's refusal that
                 // followed would blame the wrong party.
                 let expired = self.pending_host_key.take().filter(|p| {
-                    p.opened_at.elapsed() >= crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT
+                    p.opened_at.elapsed() >= crate::transport::HOST_KEY_DECISION_TIMEOUT
                 });
                 if let Some(p) = expired {
                     self.push_log(
@@ -258,7 +258,7 @@ impl App {
                                 TrustSubject::SshHostKey => "host-key",
                                 TrustSubject::FtpsCertificate => "certificate",
                             },
-                            crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT.as_secs()
+                            crate::transport::HOST_KEY_DECISION_TIMEOUT.as_secs()
                         ),
                     );
                 } else {

@@ -42,7 +42,7 @@ impl App {
     /// Enqueue uploads for the selected items in the local pane. If
     /// nothing is selected, falls back to the cursor item.
     ///
-    /// Detects collisions against the cached remote listing and, if any are
+    /// Detects collisions against a fresh listing of the remote folder and, if any are
     /// found, prompts for overwrite confirmation before enqueueing. With no
     /// collisions the jobs go straight to the dispatcher.
     pub(super) fn start_selected_uploads(&mut self) {
@@ -351,9 +351,8 @@ impl App {
         let connection = self.connection;
         tokio::spawn(async move {
             // Phase 1: build the plan from remote walks. Files become a
-            // single Download job; directories unfold into mkdirs (no-ops
-            // for downloads — local mkdirs are handled inside walk_remote)
-            // plus per-file Download jobs.
+            // single Download job; directories unfold into per-file
+            // Download jobs, and `local_dirs` for the folders to make.
             let mut plan: Vec<PlannedJob> = Vec::new();
             let mut symlinks_skipped: usize = 0;
             let mut unreadable_skipped: usize = 0;
@@ -402,8 +401,8 @@ impl App {
             }
 
             // Phase 2: local-FS conflict probe. Every Download job's
-            // destination gets metadata-checked. This is sync I/O on the
-            // local disk — fast even for thousands of files.
+            // destination gets metadata-checked. These are local, so
+            // fast even for thousands of files.
             let conflict_indices = find_download_conflicts(&plan).await;
 
             let _ = tx.send(AppEvent::WalkComplete {

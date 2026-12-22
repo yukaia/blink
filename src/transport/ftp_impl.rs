@@ -955,6 +955,9 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
                 },
             }
         }
+        // Lost while listing: that says nothing of what is there, and the
+        // job is retried on a new connection.
+        Err(e @ BlinkError::Disconnected(_)) => Err(e),
         // The listing can't say what is there: it lists nothing by that
         // name, or couldn't be read (a write-only upload folder). Nothing
         // is deleted on a guess. Whatever is there is moved aside, as a
@@ -1088,7 +1091,9 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
 
     enum Op {
         Visit(String),
-        Remove(String),
+        /// The folder, and how many of its entries were left in it
+        /// because the listing gave no usable name for them.
+        Remove(String, usize),
     }
     let mut stack = vec![Op::Visit(remote_path.to_string())];
     while let Some(op) = stack.pop() {
@@ -1105,7 +1110,7 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
         match op {
             Op::Visit(path) => {
                 let lines = list_all(stream, "list", &path).await?;
-                stack.push(Op::Remove(path.clone()));
+                let mut unreadable = 0;
                 let mut subdirs: Vec<Op> = Vec::new();
                 for line in lines {
                     if line.starts_with("total ") {
@@ -1115,7 +1120,10 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
                         .or_else(|_| ListParser::parse_dos(&line))
                     {
                         Ok(f) => f,
-                        Err(_) => continue,
+                        Err(_) => {
+                            unreadable += 1;
+                            continue;
+                        }
                     };
                     let name = parsed.name();
                     if name == "." || name == ".." {
@@ -1128,6 +1136,7 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
                             dir = %path,
                             "skipping unusable entry name in recursive delete",
                         );
+                        unreadable += 1;
                         continue;
                     };
                     // The name came off this server's own listing, so the
@@ -1139,6 +1148,7 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
                             dir = %path,
                             "skipping entry whose name would break the control channel",
                         );
+                        unreadable += 1;
                         continue;
                     }
                     if parsed.is_directory() {
@@ -1147,12 +1157,22 @@ pub async fn ftp_delete_dir_capped<T: TokioTlsStream + Send>(
                         timed_ftp("dele", &child, stream.rm(&child)).await?;
                     }
                 }
+                stack.push(Op::Remove(path, unreadable));
                 for op in subdirs.into_iter().rev() {
                     stack.push(op);
                 }
             }
-            Op::Remove(path) => {
-                timed_ftp("rmd", &path, stream.rmdir(&path)).await?;
+            Op::Remove(path, unreadable) => {
+                match timed_ftp("rmd", &path, stream.rmdir(&path)).await {
+                    // What was left in it is why it won't go.
+                    Err(e) if unreadable > 0 && !matches!(e, BlinkError::Disconnected(_)) => {
+                        let entries = if unreadable == 1 { "entry" } else { "entries" };
+                        return Err(BlinkError::transport(format!(
+                            "{e}; {unreadable} unreadable {entries} in its listing not deleted"
+                        )));
+                    }
+                    done => done?,
+                }
             }
         }
     }
@@ -1389,8 +1409,8 @@ pub(crate) mod integration {
     /// produce them on request, which is why this one is hand-rolled.
     ///
     /// Every field is read: `bad_pasv_octet`, `foreign_pasv_ip` and
-    /// `unparsable_list_line` by PASV/LIST below, `abrupt_close` by the abrupt-close branch of LIST,
-    /// RETR and STOR/APPE alike, `hostile_listing_names` by LIST,
+    /// `unparsable_list_line` by PASV/LIST below, `abrupt_close` by the
+    /// abrupt-close branch of LIST, RETR and STOR/APPE alike, `hostile_listing_names` by LIST,
     /// `reset_data_after`, `stall_next_retr` and `drop_on_next_retr` by
     /// RETR, as are `trickle` and `stall_next_data_after`, `report_size` by
     /// SIZE, `ignore_rest` by REST, `refuse_rnto_onto_existing` and
@@ -1422,6 +1442,8 @@ pub(crate) mod integration {
         pub list_options_as_name: bool,
         /// Never answer SIZE.
         pub stall_size: bool,
+        /// Never answer LIST.
+        pub stall_list: bool,
         /// Keep only this many bytes of a STOR, and still answer `226`.
         pub truncate_stor: Option<usize>,
         /// Listen on IPv6 loopback, answer `EPSV`, and refuse PASV, as an
@@ -1710,6 +1732,7 @@ pub(crate) mod integration {
                     };
                     w.write_all(reply.as_bytes()).await?;
                 }
+                "LIST" if faults.stall_list => {}
                 "LIST" => {
                     let Some(data_listener) = pasv.take() else {
                         w.write_all(b"425 use PASV first\r\n").await?;
@@ -1965,8 +1988,11 @@ pub(crate) mod integration {
                 }
                 "RMD" => {
                     let key = format!("{}/", arg.trim_end_matches('/'));
-                    let removed = store.lock().await.remove(&key).is_some();
-                    if removed {
+                    let mut files = store.lock().await;
+                    let empty = !files.keys().any(|k| *k != key && k.starts_with(&key));
+                    if !empty {
+                        w.write_all(b"550 directory not empty\r\n").await?;
+                    } else if files.remove(&key).is_some() {
                         w.write_all(b"250 directory removed\r\n").await?;
                     } else {
                         w.write_all(b"550 no such directory\r\n").await?;
@@ -2416,6 +2442,66 @@ pub(crate) mod integration {
             "the old file is put back, not left aside: {:?}",
             files.keys()
         );
+    }
+
+    /// A listing that never answers means the connection is gone, not that
+    /// the folder can't be listed: moving the old file aside on it only
+    /// waited out more deadlines, or left the file moved.
+    #[tokio::test]
+    async fn a_lost_connection_stops_an_upload_replacing_a_file() {
+        let dir = tempdir_for_test("replace-stall-list");
+        let local = dir.join("up.bin");
+        std::fs::write(&local, b"new").unwrap();
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/up.bin".to_string(), b"old".to_vec());
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            stall_list: true,
+            ..Faults::default()
+        };
+        let (port, _c, log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let err = with_timeout(transport.upload(&local, "/up.bin", None), "upload")
+            .await
+            .expect_err("LIST never answers");
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        assert!(
+            matches!(err, crate::error::BlinkError::Disconnected(_)),
+            "{err:?}"
+        );
+        let issued = log.lock().await.clone();
+        let listed = issued.iter().position(|c| c.starts_with("LIST")).unwrap();
+        assert!(
+            !issued[listed..].iter().any(|c| c.starts_with("RNFR")),
+            "{issued:?}"
+        );
+    }
+
+    /// Entries the listing couldn't be read for aren't deleted, so their
+    /// folder isn't empty: "directory not empty" alone didn't say why.
+    #[tokio::test]
+    async fn a_recursive_delete_says_what_it_could_not_read() {
+        let store = tree_store().await;
+        let faults = Faults {
+            unparsable_list_line: true,
+            ..Faults::default()
+        };
+        let (port, _c, _log) = start_server(store, faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        let err = transport.delete_dir("/tree", true).await.unwrap_err();
+        assert!(err.to_string().contains("not empty"), "{err}");
+        assert!(err.to_string().contains("1 unreadable"), "{err}");
     }
 
     /// With the listing unreadable, a refused rename still goes on to move

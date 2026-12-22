@@ -216,10 +216,14 @@ fn enter_screen(out: &mut impl io::Write, mouse: bool) -> io::Result<()> {
 /// paste left on would wrap the shell's next paste in markers it may not
 /// expect.
 fn leave_screen(out: &mut impl io::Write) -> io::Result<()> {
-    execute!(out, LeaveAlternateScreen, DisableMouseCapture)?;
-    #[cfg(not(windows))]
-    execute!(out, crossterm::event::DisableBracketedPaste)?;
-    execute!(out, Show)
+    // Each step runs whatever the ones before did, as in `restore`.
+    first_failure([
+        execute!(out, LeaveAlternateScreen),
+        execute!(out, DisableMouseCapture),
+        #[cfg(not(windows))]
+        execute!(out, crossterm::event::DisableBracketedPaste),
+        execute!(out, Show),
+    ])
 }
 
 /// Resolves when blink is told to end from outside: SIGTERM (`kill`, a
@@ -300,7 +304,7 @@ async fn run_app(mut app: App, mouse: bool, warnings: Vec<String>) -> Result<()>
     match (result, restored) {
         (Ok(()), restored) => restored,
         (Err(e), Err(restore_error)) => {
-            eprintln!("blink: could not restore the terminal: {restore_error}");
+            eprintln!("error: could not restore the terminal: {restore_error}");
             Err(e)
         }
         (Err(e), Ok(())) => Err(e),
@@ -374,6 +378,33 @@ mod tests {
         let out = written(|o| enter_screen(o, false));
         assert!(out.starts_with(ALT_SCREEN_ON), "{out:?}");
         assert!(!out.contains(MOUSE_ON), "{out:?}");
+    }
+
+    /// Leaving stopped at its first failed write, with paste mode still on
+    /// and the cursor hidden.
+    #[test]
+    fn leaving_goes_on_past_a_failed_step_and_reports_it() {
+        struct FailsOnce(bool, Vec<u8>);
+        impl std::io::Write for FailsOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("first write"));
+                }
+                self.1.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = FailsOnce(false, Vec::new());
+        let err = leave_screen(&mut out).unwrap_err();
+        assert_eq!(err.to_string(), "first write");
+        let out = String::from_utf8(out.1).unwrap();
+        assert!(out.contains(MOUSE_OFF), "{out:?}");
+        #[cfg(not(windows))]
+        assert!(out.contains(PASTE_OFF), "{out:?}");
+        assert!(out.ends_with(SHOW_CURSOR), "{out:?}");
     }
 
     /// A paste arrives whole, not as keystrokes, and the shell gets its

@@ -552,7 +552,7 @@ the value. The first run writes a commented file like this one.
 blink only ever changes the `theme` line (when you press `t`), editing it in
 place: your comments, layout, other settings and anything you changed while
 blink was running are left as they are. A symlinked `config.ini` is written
-through to its target. A file with a byte-order mark is read normally.
+through to its target, as are session files and `known_hosts`. A file with a byte-order mark is read normally.
 
 Settings blink doesn't recognise — a misspelling, a key in the wrong case
 (`Theme`), an unknown section — and a setting given twice (the first one

@@ -1081,20 +1081,14 @@ impl App {
     /// Tear down the connected session and return to the selector.
     ///
     /// Steps:
-    ///   1. Take the dispatcher and shut it down in a detached task. The
-    ///      shutdown signals the loop's atomic flag and waits for the loop
-    ///      task to exit (~100ms in the worst case). In-flight workers are
-    ///      orphaned and complete or fail naturally as the runtime tears
-    ///      down their futures — same behavior as the run-loop teardown
-    ///      path.
-    ///   2. Drop the transport and clear caches: cached password, transfer
-    ///      manager, current session, remote pane state.
-    ///   3. Reset the local pane to a clean cursor and switch focus back
-    ///      to it (the remote pane has nothing to show until the user
-    ///      reconnects).
-    ///   4. Refresh the saved-sessions list — the user may have edited or
-    ///      deleted sessions while connected, and the selector should
-    ///      reflect that on return.
+    ///   1. Cancel every transfer, running and queued.
+    ///   2. Shut the dispatcher down in a detached task.
+    ///   3. Close the browsing connection, in another, and retire its number.
+    ///   4. Write the checkpoints out, then clear everything scoped to the
+    ///      connection: password, transfer manager, session, remote pane.
+    ///   5. Focus the local pane (the remote one has nothing to show until
+    ///      the user reconnects) and refresh the saved-sessions list: the user
+    ///      may have edited or deleted sessions while connected.
     fn disconnect(&mut self) {
         // 1. Cancel what's running and queued, as the confirmation said it
         //    would. Shutting the dispatcher down only stops new jobs from
@@ -1114,19 +1108,23 @@ impl App {
             });
         }
 
-        // 3. Drop the transport. We don't `close().await` — that would
-        //    require holding the UI loop and the underlying connection
-        //    will be cleaned up by Drop / runtime teardown when the last
-        //    reference goes out of scope. The protocol-level QUIT is best
-        //    effort regardless.
-        let _ = self.transport.take();
+        // 3. Close the browsing connection off-thread, for the same reason.
+        //    The deadline covers the wait for whatever is still using it.
+        if let Some(t) = self.transport.take() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(crate::transfer::dispatcher::CLOSE_TIMEOUT, async {
+                    t.lock().await.close().await
+                })
+                .await;
+            });
+        }
         // Anything still running on it reports under the old number.
         self.connection += 1;
 
         let label = self
             .current_session
             .as_ref()
-            .map(|s| format!("{}@{}:{}", s.username, s.host, s.port))
+            .map(Session::target)
             .unwrap_or_else(|| "session".to_string());
 
         // 4. Clear connection-scoped state.
@@ -1244,10 +1242,8 @@ impl App {
         self.push_log(
             LogLevel::Info,
             format!(
-                "connecting to {}@{}:{} via {}…",
-                session.username,
-                session.host,
-                session.port,
+                "connecting to {} via {}…",
+                session.target(),
                 session.protocol.as_str()
             ),
         );
@@ -1846,7 +1842,7 @@ mod tests {
         a.screen = Screen::ConfirmHostKey;
         let mut prompt = pending_host_key();
         prompt.opened_at = std::time::Instant::now()
-            - crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT
+            - crate::transport::HOST_KEY_DECISION_TIMEOUT
             - std::time::Duration::from_secs(1);
         a.pending_host_key = Some(prompt);
 
@@ -1952,7 +1948,7 @@ mod tests {
 
     fn host_key_event() -> (
         AppEvent,
-        tokio::sync::oneshot::Receiver<crate::transport::sftp::HostKeyDecision>,
+        tokio::sync::oneshot::Receiver<crate::transport::HostKeyDecision>,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let ev = AppEvent::HostKeyUnknown {
@@ -2061,7 +2057,7 @@ mod tests {
         a.handle_key(press(KeyCode::Char('y')));
         assert_eq!(
             rx.try_recv().unwrap(),
-            crate::transport::sftp::HostKeyDecision::AcceptAndSave,
+            crate::transport::HostKeyDecision::AcceptAndSave,
         );
     }
 
@@ -2215,7 +2211,7 @@ mod tests {
         for id in [running, queued] {
             assert_eq!(
                 m.job(id).unwrap().state,
-                crate::transfer::TransferState::Failed("cancelled".into())
+                crate::transfer::TransferState::Cancelled
             );
         }
         assert!(
@@ -2533,6 +2529,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(on_disk.jobs[0].status(), crate::checkpoint::JobStatus::Done);
+    }
+
+    /// The browsing connection was dropped, where a worker's is closed: the
+    /// server saw it vanish.
+    #[tokio::test]
+    async fn disconnecting_closes_the_browsing_connection() {
+        let _home = crate::paths::test_home();
+        let mut a = app();
+        let mock = crate::transport::mock::MockTransport::new();
+        let closes = mock.closes();
+        a.transport = Some(Arc::new(Mutex::new(Box::new(mock) as Box<dyn Transport>)));
+
+        a.disconnect();
+
+        assert!(a.transport.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while closes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connection is closed");
+    }
+
+    /// `me@::1:2222` can't be told from a host `::1:2222` with no port.
+    #[tokio::test]
+    async fn the_log_brackets_an_ipv6_host() {
+        let _home = crate::paths::test_home();
+        let mut a = app();
+        let s = Session::from_url("sftp://me@[::1]:1").unwrap();
+        a.start_connect(s.clone(), None);
+        assert!(
+            logged(&a, "connecting to me@[::1]:1 via"),
+            "{}",
+            last_log(&a)
+        );
+        a.cancel_connect();
+        a.current_session = Some(s);
+        a.disconnect();
+        assert_eq!(last_log(&a), "disconnected from me@[::1]:1");
     }
 
     /// SIGTERM and SIGHUP end the loop as a quit does, with no prompt, so
@@ -4513,7 +4549,7 @@ mod tests {
         let mut prompt = pending_host_key();
         prompt.subject = crate::tui::event::TrustSubject::FtpsCertificate;
         prompt.opened_at = std::time::Instant::now()
-            - crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT
+            - crate::transport::HOST_KEY_DECISION_TIMEOUT
             - std::time::Duration::from_secs(1);
         a.pending_host_key = Some(prompt);
         a.handle_app_event(AppEvent::ConnectFailed {

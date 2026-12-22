@@ -273,7 +273,7 @@ pub fn save_setting(section: &str, key: &str, value: &str) -> Result<()> {
             "`{key}` can't be saved: its value holds a line break"
         )));
     }
-    let path = write_target(&paths::config_file()?)?;
+    let path = paths::config_file()?;
     let text = match read_capped(&path, MAX_CONFIG_BYTES) {
         Ok(text) => text,
         Err(BlinkError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => default_text(),
@@ -293,7 +293,7 @@ pub fn save_setting(section: &str, key: &str, value: &str) -> Result<()> {
 
 /// Write the commented default `config.ini`.
 fn write_default() -> Result<()> {
-    let path = write_target(&paths::config_file()?)?;
+    let path = paths::config_file()?;
     let text = default_text();
     paths::atomic_write(&path, |f| {
         use std::io::Write as _;
@@ -328,28 +328,6 @@ fn default_text() -> String {
         confirm = d.general.confirm_quit,
         mouse = d.terminal.mouse,
     )
-}
-
-/// The file a write to `path` should go to: `path`, or if it's a symlink
-/// (a chain of them, even a dangling one), what it points at.
-fn write_target(path: &Path) -> Result<std::path::PathBuf> {
-    let mut p = path.to_path_buf();
-    for _ in 0..16 {
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let link = fs::read_link(&p)?;
-                p = match p.parent() {
-                    Some(dir) if link.is_relative() => dir.join(link),
-                    _ => link,
-                };
-            }
-            _ => return Ok(p),
-        }
-    }
-    Err(BlinkError::other(format!(
-        "{}: too many levels of symbolic links",
-        path.display()
-    )))
 }
 
 /// `text` with `key` in `[section]` set to `value`, everything else kept:
@@ -445,7 +423,8 @@ fn read_capped(path: &Path, max: u64) -> Result<String> {
 ///
 /// Theme names are used to build file paths (`themes_dir/<name>.ini`), so we
 /// must reject values that could traverse outside the themes directory.
-/// Allowed: alphanumerics, `-`, `_`, `.` (single dots, not `..`).
+/// Refused: path separators, `:`, NUL, control characters and `..`. Anything
+/// else, spaces and non-ASCII included, is allowed.
 pub(crate) fn validate_theme_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(BlinkError::config("theme name must not be empty"));

@@ -25,6 +25,12 @@
 //! [appearance]
 //! ; overrides the global setting
 //! theme = tokyo-night
+//!
+//! [tls]
+//! ; FTPS only: trust the certificate pinned below, whoever signed it
+//! accept_invalid_certs = true
+//! ; its SHA-256, written when the first connect accepts it
+//! cert_sha256 = <64 hex digits>
 //! ```
 //!
 //! Comments go on lines of their own: a `;` after a value is read as part
@@ -226,6 +232,13 @@ pub struct Session {
 }
 
 impl Session {
+    /// `user@host:port` for messages, an IPv6 host in brackets. Not
+    /// sanitized: the log does that, and views use `views::session_target`.
+    pub fn target(&self) -> String {
+        let at = crate::transport::ftp_impl::host_port(&self.host, self.port);
+        format!("{}@{at}", self.username)
+    }
+
     /// How this session's uploads put their files in place: `rename` for
     /// SFTP and SCP whatever the file says, the file's `upload_mode` for
     /// FTP and FTPS, and without one, `auto` for an anonymous login, whose
@@ -331,10 +344,10 @@ impl Session {
         if self.port == 0 {
             return Err(BlinkError::config(PORT_RANGE));
         }
-        validate_network_field("name", &self.name)?;
-        validate_network_field("host", &self.host)?;
-        validate_network_field("username", &self.username)?;
-        validate_network_field("remote_dir", &self.remote_dir)?;
+        validate_network_field("session.name", &self.name)?;
+        validate_network_field("session.host", &self.host)?;
+        validate_network_field("session.username", &self.username)?;
+        validate_network_field("session.remote_dir", &self.remote_dir)?;
         for (field, value) in [
             ("name", self.name.as_str()),
             ("host", &self.host),
@@ -511,7 +524,7 @@ impl Session {
         // Every field `save` checks, checked here too: rust-ini unescapes
         // `\r\n` and `\0` in values, so a file can carry them, and one that
         // loaded with them could never be saved again.
-        validate_network_field("name", &name)?;
+        validate_network_field("session.name", &name)?;
         // As `validate` refuses it: a session with no name loaded, showed
         // as a blank row, and could never be saved again.
         if name.trim().is_empty() {
@@ -526,7 +539,7 @@ impl Session {
             .get("host")
             .ok_or_else(|| BlinkError::config("missing session.host"))?
             .to_string();
-        validate_network_field("host", &host)?;
+        validate_network_field("session.host", &host)?;
         // As `validate` refuses it: it loaded, and failed only at connect.
         if host.trim().is_empty() {
             return Err(BlinkError::config(EMPTY_HOST));
@@ -545,10 +558,10 @@ impl Session {
         };
 
         let username = s.get("username").unwrap_or("").to_string();
-        validate_network_field("username", &username)?;
+        validate_network_field("session.username", &username)?;
 
         let remote_dir = s.get("remote_dir").unwrap_or("/").to_string();
-        validate_network_field("remote_dir", &remote_dir)?;
+        validate_network_field("session.remote_dir", &remote_dir)?;
 
         let local_dir = match s.get("local_dir") {
             Some(v) => {
@@ -891,7 +904,7 @@ impl Session {
         // handed. `check_ftp_path` also refuses such a path at the FTP
         // boundary; `load_from` applies this same check to the field read
         // from a session file.
-        validate_network_field("remote_dir", &remote_dir)?;
+        validate_network_field("path", &remote_dir)?;
 
         Ok(Self {
             name: host.clone(),
@@ -977,10 +990,12 @@ fn hex_digit(b: u8) -> Option<u8> {
 /// Null bytes cause hostname truncation in C-based SSH libraries, potentially
 /// causing blink to connect to a different host than displayed. Newlines and
 /// carriage returns could inject extra lines into known_hosts or log output.
+/// `field` is what the error calls it: `session.host` in a file, `host` in a
+/// URL.
 fn validate_network_field(field: &str, value: &str) -> Result<()> {
     if value.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r')) {
         return Err(BlinkError::config(format!(
-            "session.{field} must not contain null bytes or newlines"
+            "{field} must not contain null bytes or newlines"
         )));
     }
     Ok(())
@@ -1250,7 +1265,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("remote_dir"),
+            err.contains("path"),
             "expected remote_dir to be refused, got: {err}"
         );
     }
@@ -1913,6 +1928,36 @@ mod tests {
 
     /// An unrecognised value read as `false`, turning certificate checks
     /// back on without a word.
+    /// Renaming over a dotfiles symlink replaced it with a plain file.
+    #[cfg(unix)]
+    #[test]
+    fn saving_writes_through_a_symlink() {
+        let home = crate::paths::test_home();
+        let mut s = Session::from_url("sftp://me@h.example").unwrap();
+        s.save().unwrap();
+        let path = s.path().unwrap();
+        let real = home.path().join("dotfiles-session.ini");
+        fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+
+        s.port = 2222;
+        s.save().unwrap();
+
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(Session::load_from(&real).unwrap().port, 2222);
+    }
+
+    /// `blink connect` has no session file, so no `session.` field to name.
+    #[test]
+    fn a_url_with_a_line_break_is_refused_in_the_urls_terms() {
+        let err = Session::from_url("ftp://h.example/a%0d%0aDELE%20b")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("newlines"), "{err}");
+        assert!(err.contains("path"), "{err}");
+        assert!(!err.contains("session."), "{err}");
+    }
+
     #[test]
     fn a_byte_order_mark_is_skipped() {
         let home = crate::paths::test_home();

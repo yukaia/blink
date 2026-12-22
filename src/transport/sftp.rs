@@ -65,22 +65,7 @@ use crate::error::{self, BlinkError, Result};
 use crate::known_hosts::{self, KeyStatus, SessionTrust};
 use crate::session::{AuthMethod, Protocol, Session};
 use crate::transport::error_map::{map_sftp, map_sftp_io};
-use crate::transport::{EntryKind, ProgressUpdate, RemoteEntry, Transport};
-
-// ---------------------------------------------------------------------------
-// Host-key decision types (shared with the TUI layer via AppEvent)
-// ---------------------------------------------------------------------------
-
-/// The user's response to an unknown host-key prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostKeyDecision {
-    /// Accept the key and save it to the known-hosts file.
-    AcceptAndSave,
-    /// Accept the key for this session only; do not persist.
-    AcceptOnce,
-    /// Reject the key; abort the connection.
-    Reject,
-}
+use crate::transport::{EntryKind, HostKeyDecision, ProgressUpdate, RemoteEntry, Transport};
 
 // ---------------------------------------------------------------------------
 // russh client handler
@@ -109,16 +94,6 @@ struct KnownHostsHandler {
     /// deadline does not run meanwhile. See [`crate::transport::UserWait`].
     user_wait: crate::transport::UserWait,
 }
-
-/// How long the host-key prompt waits for an answer before rejecting.
-///
-/// The connect deadline is paused meanwhile, so this is the user's whole
-/// allowance. Two minutes is OpenSSH's default `LoginGraceTime`: the server
-/// drops an unauthenticated connection after that, so waiting longer would
-/// only trade an honest "prompt timed out" for a confusing failure after the
-/// user finally answers.
-pub(crate) const HOST_KEY_DECISION_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(120);
 
 impl KnownHostsHandler {
     /// Human-readable form of the host, used in TUI prompts and log lines.
@@ -293,21 +268,9 @@ impl Handler for KnownHostsHandler {
             return Ok(false);
         }
 
-        // Wait for the user, with the connect deadline paused, but not
-        // forever: see `HOST_KEY_DECISION_TIMEOUT`.
-        let decision = {
-            let _waiting = self.user_wait.waiting();
-            match tokio::time::timeout(HOST_KEY_DECISION_TIMEOUT, decision_rx).await {
-                Ok(d) => d.unwrap_or(HostKeyDecision::Reject),
-                Err(_) => {
-                    tracing::warn!(
-                        host = %display_host,
-                        "host-key decision timed out — rejecting"
-                    );
-                    HostKeyDecision::Reject
-                }
-            }
-        };
+        let decision =
+            crate::transport::await_trust_decision(&display_host, decision_rx, &self.user_wait)
+                .await;
 
         match decision {
             HostKeyDecision::AcceptAndSave => {
@@ -2386,8 +2349,9 @@ mod integration {
     };
     use tokio::sync::Mutex;
 
-    use super::{HostKeyDecision, MAX_QUEUED_JOBS, SftpTransport};
+    use super::{MAX_QUEUED_JOBS, SftpTransport};
     use crate::session::{AuthMethod, Protocol, Session};
+    use crate::transport::HostKeyDecision;
     use crate::transport::Transport;
     use crate::tui::event::AppEvent;
 
@@ -5399,7 +5363,7 @@ mod integration {
             "the prompt is open, so the deadline must be paused",
         );
 
-        let _ = decision_tx.send(super::HostKeyDecision::AcceptOnce);
+        let _ = decision_tx.send(crate::transport::HostKeyDecision::AcceptOnce);
         assert!(check.await.unwrap().unwrap(), "accepted once");
         assert!(!*waiting.borrow(), "answered, so the deadline runs again");
     }
@@ -5459,7 +5423,7 @@ mod integration {
         else {
             panic!("an unknown key must raise the prompt");
         };
-        let _ = decision_tx.send(super::HostKeyDecision::AcceptAndSave);
+        let _ = decision_tx.send(crate::transport::HostKeyDecision::AcceptAndSave);
         assert!(check.await.unwrap().unwrap(), "accepted, as the user chose");
 
         let (message, refused) = store_problem(&mut ev_rx);
@@ -5493,7 +5457,7 @@ mod integration {
         };
         let other = "AAAAC3NzaC1lZDI1NTE5AAAAIOtherkey";
         crate::known_hosts::append("example.test", 22, "ssh-ed25519", other).unwrap();
-        let _ = decision_tx.send(super::HostKeyDecision::AcceptAndSave);
+        let _ = decision_tx.send(crate::transport::HostKeyDecision::AcceptAndSave);
 
         assert!(!check.await.unwrap().unwrap(), "refused");
         let (message, refused) = store_problem(&mut ev_rx);
@@ -5526,7 +5490,7 @@ mod integration {
         assert!(!check.await.unwrap().unwrap(), "an expired prompt rejects");
         assert_eq!(
             started.elapsed(),
-            super::HOST_KEY_DECISION_TIMEOUT,
+            crate::transport::HOST_KEY_DECISION_TIMEOUT,
             "it waits the prompt's own limit, no less",
         );
         assert!(!*waiting.borrow(), "and ends the pause");

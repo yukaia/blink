@@ -802,9 +802,9 @@ pub struct PendingHostKey {
     pub key_type: String,
     pub fingerprint: String,
     /// One-shot sender; consumed exactly once when the user decides.
-    pub decision_tx: Option<tokio::sync::oneshot::Sender<crate::transport::sftp::HostKeyDecision>>,
+    pub decision_tx: Option<tokio::sync::oneshot::Sender<crate::transport::HostKeyDecision>>,
     /// When the prompt appeared. A connect that fails with the prompt still
-    /// open after [`crate::transport::sftp::HOST_KEY_DECISION_TIMEOUT`]
+    /// open after [`crate::transport::HOST_KEY_DECISION_TIMEOUT`]
     /// failed because the prompt expired, and the log says so.
     pub opened_at: std::time::Instant,
 }
@@ -817,7 +817,7 @@ impl Drop for PendingHostKey {
     /// matches the rest of the host-key flow.
     fn drop(&mut self) {
         if let Some(tx) = self.decision_tx.take() {
-            let _ = tx.send(crate::transport::sftp::HostKeyDecision::Reject);
+            let _ = tx.send(crate::transport::HostKeyDecision::Reject);
         }
     }
 }

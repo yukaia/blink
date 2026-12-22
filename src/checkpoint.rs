@@ -40,6 +40,8 @@
 //! batches with a checkpoint that's never written ([`Checkpoint::new_unsaved`]),
 //! isn't offered or able to resume or discard the one in use, and says so;
 //! `blink checkpoints` keeps a checkpoint in use rather than removing it.
+//! A lock file outlives its checkpoint: only `blink checkpoints --clean` or
+//! `--force` removes them.
 //!
 //! ## Format (version 4)
 //!
@@ -359,12 +361,33 @@ impl StoreLock {
             }
         };
         match file.try_lock() {
+            // Removed since it was opened (`blink checkpoints --clean`): the
+            // lock is on a file nobody else will find, and holds nothing.
+            Ok(()) if !is_file_at(&file, path) => Self::try_take_at(path, create),
             Ok(()) => Ok(Some(Self(std::sync::Arc::new(file)))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
                 Err(BlinkError::other(format!("{}: lock: {e}", path.display())))
             }
         }
+    }
+}
+
+/// Whether `file`, opened from `path`, is still what is there. Off Unix, only
+/// whether anything is.
+fn is_file_at(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.exists()
     }
 }
 
@@ -557,9 +580,9 @@ impl Checkpoint {
     /// landed at.
     ///
     /// Storage is one checkpoint per session, origin and direction, so a
-    /// second batch of the same direction used to overwrite the first — while the first
-    /// was still running, leaving it unresumable and its `.blink-part` files
-    /// unfindable. Appending keeps both in one file; the caller offsets its
+    /// second batch of the same direction used to overwrite the first — while
+    /// the first was still running, leaving it unresumable and its
+    /// `.blink-part` files unfindable. Appending keeps both in one file; the caller offsets its
     /// job-id map by the returned base.
     ///
     /// Refuses, leaving the checkpoint as it was, when the result could
@@ -1531,6 +1554,11 @@ pub fn list_and_clean(clean: bool, force: bool) -> Result<()> {
             // `--force` promises every file. One it can't read names no
             // partials to sweep, so the file is all there is to remove.
             Err(e) if force && !in_use => {
+                let Ok(Some(_held)) = StoreLock::try_take_at(&lock_path_for(path), true) else {
+                    println!("kept     {}  (in use by a running blink)", shown(path));
+                    kept += 1;
+                    continue;
+                };
                 match fs::remove_file(path) {
                     Ok(()) => {
                         let _ = fs::remove_file(lock_path_for(path));
@@ -3333,6 +3361,22 @@ mod audit2_tests {
     }
 
     // -- one blink at a time ------------------------------------------------
+
+    /// `--clean` removes a lock file it holds. A blink that had opened the
+    /// file by then went on to lock it, while the next one made and locked a
+    /// new file: two holders.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_removed_lock_file_is_told_apart() {
+        let home = paths::test_home();
+        let path = home.path().join("x.lock");
+        let opened = std::fs::File::create(&path).unwrap();
+        assert!(is_file_at(&opened, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_file_at(&opened, &path));
+        std::fs::File::create(&path).unwrap();
+        assert!(!is_file_at(&opened, &path), "another file by that name");
+    }
 
     #[test]
     fn a_checkpoints_lock_is_held_by_one_holder_at_a_time() {

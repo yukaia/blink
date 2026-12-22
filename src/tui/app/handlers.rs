@@ -590,7 +590,7 @@ impl App {
     }
 
     pub(super) fn handle_confirm_host_key(&mut self, key: KeyEvent) {
-        use crate::transport::sftp::HostKeyDecision;
+        use crate::transport::HostKeyDecision;
         if self.prompt_arming() {
             return;
         }

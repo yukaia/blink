@@ -1296,6 +1296,22 @@ mod tests {
     // through `filter_out_host` — the same split `check` / `check_in_str`
     // already uses.
 
+    /// Renaming over a dotfiles symlink replaced it with a plain file.
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_host_writes_through_a_symlink() {
+        let home = crate::paths::test_home();
+        let path = known_hosts_path().unwrap();
+        let real = home.path().join("dotfiles-known_hosts");
+        std::fs::write(&real, format!("h.example ssh-ed25519 {ED_KEY}\n")).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+
+        assert_eq!(remove_host("h.example", 22).unwrap(), 1);
+
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "");
+    }
+
     #[test]
     fn remove_drops_the_canonical_entry() {
         let raw = format!("prod.example.com ssh-ed25519 {ED_KEY}\n");

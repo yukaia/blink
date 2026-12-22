@@ -346,9 +346,6 @@ fn walk_too_large() -> BlinkError {
     ))
 }
 
-/// Walk a local subtree rooted at `local_root` and produce a flat plan of
-/// remote mkdirs + file uploads with destinations rooted at `remote_root`.
-/// Mirror image of [`walk_remote`].
 /// Where an upload the user picked, a file or a folder, reads from: `local`
 /// itself, or, when it is a symlink of the user's own, its target. Or why
 /// it is refused, ready for the log.
@@ -382,6 +379,9 @@ pub async fn upload_source(local: &Path) -> std::result::Result<PathBuf, String>
     })
 }
 
+/// Walk a local subtree rooted at `local_root` and produce a flat plan of
+/// remote mkdirs + file uploads with destinations rooted at `remote_root`.
+/// Mirror image of [`walk_remote`].
 pub async fn walk_local(local_root: &Path, remote_root: &str) -> Result<WalkResult> {
     walk_local_within(local_root, remote_root, MAX_QUEUED_JOBS).await
 }
