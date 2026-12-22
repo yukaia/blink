@@ -134,7 +134,7 @@ impl App {
 
         // A file that won't load is reported and stepped over; stopping on
         // it meant every later press retried it and nothing after it could
-        // be reached. Built-ins always load, so this ends.
+        // be reached. One lap at most, so this ends even if none loads.
         for step in 1..=names.len() {
             let idx = ((current_idx + step as isize) as usize) % names.len();
             let next_name = &names[idx];

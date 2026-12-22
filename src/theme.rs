@@ -104,8 +104,13 @@ impl Theme {
     /// built-ins. The result is downgraded to the 256-colour palette when
     /// the terminal doesn't look able to show 24-bit colour.
     pub fn load(name: &str) -> Result<Self> {
-        let theme = Self::load_rgb(name)?;
-        Ok(if truecolor() { theme } else { theme.into_256() })
+        Ok(Self::load_rgb(name)?.for_terminal())
+    }
+
+    /// Downgraded to 256 colours unless the terminal looks able to show
+    /// 24-bit colour.
+    fn for_terminal(self) -> Self {
+        if truecolor() { self } else { self.into_256() }
     }
 
     fn load_rgb(name: &str) -> Result<Self> {
@@ -137,13 +142,18 @@ impl Theme {
         match Self::load(name) {
             Ok(theme) => (theme, None),
             Err(e) => {
-                let fallback = Self::load(FALLBACK).expect("the fallback is a built-in");
+                // The user's own `dracula.ini` shadows the built-in, and may
+                // be what failed; the built-in itself can't.
+                let (fallback, using) = match Self::load(FALLBACK) {
+                    Ok(theme) => (theme, FALLBACK.to_string()),
+                    Err(_) => (dracula().for_terminal(), format!("the built-in {FALLBACK}")),
+                };
                 let shown = error::sanitize(name.to_string());
                 let why = match e {
                     BlinkError::ThemeNotFound(_) => format!("theme `{shown}` not found"),
                     e => format!("theme `{shown}` failed to load: {e}"),
                 };
-                (fallback, Some(format!("{why}; using {FALLBACK}")))
+                (fallback, Some(format!("{why}; using {using}")))
             }
         }
     }
@@ -823,6 +833,22 @@ mod tests {
 
         let (t, warning) = Theme::load_or_fallback("nord");
         assert_eq!((t.key.as_str(), warning), ("nord", None));
+    }
+
+    /// The user's own `dracula.ini` shadows the built-in fallback, and a
+    /// broken one panicked at startup.
+    #[test]
+    fn startup_falls_back_past_a_broken_dracula_of_the_users() {
+        let _home = paths::test_home();
+        write_user("dracula", "[colors]\nbg=nope\n");
+
+        for name in ["dracula", "long-gone"] {
+            let (t, warning) = Theme::load_or_fallback(name);
+            assert_eq!(t.key, "dracula");
+            assert_eq!(t.bg, dracula().for_terminal().bg);
+            let w = warning.unwrap();
+            assert!(w.ends_with("using the built-in dracula"), "{w}");
+        }
     }
 
     // -- 256-colour fallback ------------------------------------------------

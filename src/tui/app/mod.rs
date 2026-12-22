@@ -3648,6 +3648,59 @@ mod tests {
         );
     }
 
+    /// Each failure used to write the whole checkpoint, on this thread: a
+    /// large batch on a full disk froze the interface.
+    #[tokio::test]
+    async fn a_failure_writes_at_once_only_when_it_ends_the_batch() {
+        let (mut a, _cleanup) = checkpoint_app("debounce-failed");
+        a.dispatch_plan(
+            vec![download(0), download(1), download(2)],
+            CheckpointKind::Download,
+        );
+        let ids = batch_ids(&a);
+        finish(&mut a, ids[0], None);
+
+        finish(&mut a, ids[1], Some("disk full"));
+        assert!(
+            a.active_checkpoints[&CheckpointKind::Download].is_dirty(),
+            "a failure mid-batch forced a write instead of coalescing",
+        );
+
+        finish(&mut a, ids[2], Some("disk full"));
+        assert!(
+            !a.active_checkpoints[&CheckpointKind::Download].is_dirty(),
+            "no later mark would write these",
+        );
+    }
+
+    /// A failed file transferred again by hand left its old entry pending,
+    /// and the next `r` transferred it once more over the result.
+    #[tokio::test]
+    async fn redoing_a_failed_job_by_hand_settles_its_old_entry() {
+        let (mut a, _cleanup) = checkpoint_app("redone");
+        let mkdir = || crate::tui::plan::PlannedJob::Mkdir {
+            remote_path: "/r/d".into(),
+        };
+        a.dispatch_plan(vec![mkdir(), upload(0), upload(1)], CheckpointKind::Upload);
+        for id in batch_ids(&a) {
+            finish(&mut a, id, Some("boom"));
+        }
+
+        a.dispatch_plan(vec![mkdir(), upload(0)], CheckpointKind::Upload);
+        let unfinished: Vec<bool> = a.active_checkpoints[&CheckpointKind::Upload]
+            .jobs
+            .iter()
+            .map(|j| j.needs_resume())
+            .collect();
+        assert_eq!(unfinished, [false, false, true, true, true]);
+        for id in batch_ids(&a) {
+            finish(&mut a, id, None);
+        }
+
+        a.resume_walk(CheckpointKind::Upload);
+        assert_eq!(queued_paths(&a), ["/r/1"], "only what is still undone");
+    }
+
     #[tokio::test]
     async fn cancelling_a_batch_writes_immediately() {
         // The other side of the contract: a cancel is exactly the state the
