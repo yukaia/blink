@@ -23,6 +23,15 @@ workaround (`load_key`, pinned by `ECDSA_PEM_KEY_ENCRYPTED`); drop that,
 and the README's caveat under Connectivity, once a russh release loads
 the key. What's left is reporting it upstream.
 
+Legacy-PEM RSA keys encrypted with AES-256 (`openssl genrsa -traditional
+-aes256`, `DEK-Info: AES-256-CBC`) don't load either. russh's
+`decode_secret_key` recognises only the `AES-128-CBC` header, so it parses
+the ciphertext as a plain key. blink never asks for the passphrase and
+shows a PKCS#1 ASN.1 error, with or without one (reproduced 2026-12-22;
+the AES-128 form works). Until russh reads them, `load_key` could name the
+`ssh-keygen -p` workaround as it does for ECDSA, and the README's caveat
+should cover them.
+
 ## Remote names that aren't UTF-8
 
 Found in the full audit (2026-12-10). russh-sftp is built without its
@@ -78,46 +87,41 @@ runs:
 ## Findings from the code audit of 2026-12-21
 
 Every `.rs` file was read on its own. Nothing critical turned up. Line
-numbers are as of `eb034bd`. Check each item is still there before
-starting it.
+numbers are as of `eb034bd`. Rechecked on 2026-12-22: the bugs marked
+"reproduced" were run in a throwaway test, the other bugs confirmed by
+reading. The later sections were mostly, not wholly, rechecked, and no
+performance item has been measured.
 
 ### Bugs
 
-- **`..` sorts below some local folders.** `read_local_entries`
+- **A failed checkpoint move can mark another batch's jobs done**
+  (`move_checkpoints`, `tui/app/checkpoint_glue.rs:117`; reproduced).
+  After `rename_session` it loads the checkpoint under the new name and
+  takes it for the moved one. If the move failed (a full disk, say) and
+  the new name already had a checkpoint for the same server, that is
+  another batch's, and this batch's job indexes then mark its entries: a
+  resume of that batch skips files never transferred. Rare. Fix: load the
+  new name only for a direction whose move succeeded, which means
+  `rename_session` reporting success per kind.
+- **`..` sorts below some local folders** (reproduced). `read_local_entries`
   (`tui/app/panes.rs`) pushes the parent row before the dirs-first /
   `display_name` sort. A folder whose name starts with a byte below `.`
   (space `! # $ % & ' ( ) + , -`) lands above it. The remote pane does
   it right: `build_remote_pane_entries` (`tui/app/mod.rs`) sorts, then
   prepends. The sort closure is written out in both places, which is how
   they drifted. A shared helper that sorts and then prepends fixes both.
-- **FTP `close()` has no QUIT deadline** (`transport/ftp_impl.rs`). It's
-  guarded only when `broken`. A job that failed with Permission,
-  NotFound or Transport leaves `broken = false`, so a stalled server
-  hangs the close. The dispatcher's `CLOSE_TIMEOUT` bounds it there, and
-  nowhere else. Fix: `timed_ftp("quit", "", self.stream.quit())`.
-- **`walk_local` drops names `join_remote` refuses without a word**
-  (`tui/plan.rs:467`, a bare `continue`). `walk_remote` counts the same
-  case in `unsafe_skipped`, and `WalkResult`'s docs promise every skip
-  is reported.
-- **`remove_orphan_parts` deletes the sidecar even when the partial's
-  removal failed** (`checkpoint.rs`). `partial_is_this_jobs` treats a
-  partial with no sidecar as "this job's", so a later sweep from another
-  checkpoint at the same path would delete it. Remove the sidecar only
-  on Ok or NotFound.
-- **`rename_one` can leave jobs in two checkpoints** (`checkpoint.rs`).
-  It flushes under the new name and then removes the old file. If the
-  remove fails, both hold the old jobs. The failure is reported, but the
-  message doesn't say the jobs are now duplicated.
 - **Ctrl+S under a new name moves the checkpoints but keeps the old
   file** (`handle_save_session`, `tui/app/handlers.rs`). It's a "save
   as" (no delete of the old session), yet `move_checkpoints(old, new)`
   takes the old session's unfinished batches. Fine for an ad-hoc
-  session, whose old name has no file. For a saved session, either copy
-  the checkpoints or don't move them. The edit-form rename is consistent:
+  session, whose old name has no file. The move is deliberate, so that `r`
+  still finds the running batch; what to do for a saved session is a
+  decision to make, not a plain fix. The edit-form rename is consistent:
   it deletes the old file and moves the checkpoints.
 - **An empty `host` passes `Session::validate` / `load_from`**
-  (`session.rs`). `from_url` and the form (`actions.rs:109`) refuse it,
-  but validate's doc says invariants live there, not in each form.
+  (`session.rs`; reproduced). `from_url` and the form (`actions.rs:109`)
+  refuse it, but validate's doc says invariants live there, not in each
+  form.
 - **`App::new` swallows an unreadable sessions directory**
   (`Session::list_all_detailed().ok()`, `tui/app/mod.rs`). The selector
   says "no saved sessions". `reload_sessions` logs the same error, so
@@ -127,6 +131,20 @@ starting it.
   `map_sftp`, so a dropped connection during a preview isn't
   `Disconnected` and loses the op and path. Its over-limit error doesn't
   name the file, while FTP's says `retr {path}: …`.
+
+### Hardening, no live bug
+
+- **FTP `close()` has no QUIT deadline of its own**
+  (`transport/ftp_impl.rs`). Every production caller goes through the
+  dispatcher's `close_within`, so nothing hangs today; a new caller could.
+  `timed_ftp("quit", "", self.stream.quit())` would cover it.
+- **`remove_orphan_parts` deletes the sidecar even when the partial's
+  removal failed** (`checkpoint.rs`; reproduced). Harmless: that partial
+  was due for deletion, and a later sweep still may delete it.
+- **`rename_one` leaves jobs in two checkpoints** if the write under the
+  new name works and the remove of the old file, in the same folder, then
+  fails (`checkpoint.rs`). Very unlikely. The failure is reported, but not
+  that the jobs are now in both.
 
 ### Errors with no path
 
@@ -175,7 +193,10 @@ usually names the file (FTP's "write {part}: …", known_hosts'
   `atomic_write` on the link path and replace it with a plain file.
 - **Leftover `.lock` files.** `settle_checkpoint`, `resume_walk`'s
   "already complete" path and `discard` remove the json but not the lock
-  beside it. `list_and_clean` removes both.
+  beside it. `list_and_clean` removes both. Don't just delete it in the
+  other places: unlinking a lock file another blink has open lets two
+  each hold "the" lock. Leaving it may be right, and `list_and_clean` the
+  one to change.
 - **Host formats.** The FTPS cert prompt shows `host:port`. SSH's prompt
   shows the known_hosts form (`host`, or `[host]:port`). The
   "connecting to" and "disconnected from" log lines build
@@ -183,8 +204,6 @@ usually names the file (FTP's "write {part}: …", known_hosts'
   `views::session_target` doesn't.
 - **FTPS prompt timeout is silent.** SFTP logs "host-key decision timed
   out — rejecting".
-- **`known_hosts changed while deciding`** (`sftp.rs` ~330) isn't
-  sanitized, unlike its two siblings.
 - **Cancelled state.** `TransferEvent::Cancelled` exists to avoid
   matching strings, but the job state is still `Failed("cancelled")`. A
   `TransferState::Cancelled` would fix it.
@@ -251,5 +270,3 @@ usually names the file (FTP's "write {part}: …", known_hosts'
 
 - `checkpoint.rs`: `#[derive(Default)]` on its own line; a test module
   named `audit2_tests`.
-- `widgets.rs` `log_message_rows` trims trailing spaces on every row but
-  the last.
