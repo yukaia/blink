@@ -471,16 +471,16 @@ impl App {
     pub fn new(config: Config, theme: Theme) -> Self {
         // `new` predates the log, so stash any unreadable session files and
         // let `run` report them once the log exists.
-        let listing = Session::list_all_detailed().ok();
-        let (sessions, startup_warnings) = match listing {
-            Some(l) => (
+        let (sessions, startup_warnings) = match Session::list_all_detailed() {
+            Ok(l) => (
                 l.sessions,
                 l.skipped
                     .into_iter()
                     .map(|skip| format!("unreadable session {skip}"))
                     .collect(),
             ),
-            None => (Vec::new(), Vec::new()),
+            // Without this the selector just said there were none.
+            Err(e) => (Vec::new(), vec![format!("could not list sessions: {e}")]),
         };
         let mut local = PaneState::empty();
         local.path = crate::paths::default_local_dir().display().to_string();
@@ -1427,26 +1427,14 @@ fn is_ctrl_chord(m: crossterm::event::KeyModifiers) -> bool {
 /// Build the visible entries for the remote pane, prepending `..` unless the
 /// path is already root.
 fn build_remote_pane_entries(remote_entries: &[RemoteEntry], path: &str) -> Vec<PaneEntry> {
-    let mut entries: Vec<PaneEntry> = remote_entries
+    let entries: Vec<PaneEntry> = remote_entries
         .iter()
         .map(|e| PaneEntry {
             is_link: e.kind == crate::transport::EntryKind::Symlink,
             ..PaneEntry::new(e.raw_name.clone(), e.is_dir(), e.size)
         })
         .collect();
-    // Sort on what the user reads, so the pane is ordered the way it looks.
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.display_name.cmp(&b.display_name),
-    });
-
-    let mut out = Vec::with_capacity(entries.len() + 1);
-    if path != "/" {
-        out.push(PaneEntry::parent());
-    }
-    out.extend(entries);
-    out
+    panes::arrange_rows(entries, path != "/")
 }
 
 /// Pull a short display name from a TransferJob — the basename of its remote
@@ -1584,6 +1572,20 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    /// A sessions folder that can't be read is not the same as having no
+    /// saved sessions.
+    #[test]
+    fn an_unreadable_sessions_folder_is_reported_at_startup() {
+        let _home = crate::paths::test_home();
+        std::fs::write(crate::paths::lookup("sessions").unwrap(), b"a file").unwrap();
+
+        let a = app();
+
+        assert!(a.sessions.is_empty());
+        assert_eq!(a.startup_warnings.len(), 1, "{:?}", a.startup_warnings);
+        assert!(a.startup_warnings[0].starts_with("could not list sessions: "));
     }
 
     #[test]

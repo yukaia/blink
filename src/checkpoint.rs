@@ -1033,7 +1033,7 @@ pub fn discard(session: &str, origin: &str, kind: CheckpointKind) -> Result<Disc
 }
 
 /// Move `old`'s checkpoints for `origin` to the session name `new`, for a
-/// session being renamed. Returns what could not be moved.
+/// session being renamed. Says which directions moved, and what could not.
 ///
 /// Checkpoints are keyed by session name, so a rename that left them
 /// behind cut the session off from its unfinished batches: they were no
@@ -1041,33 +1041,44 @@ pub fn discard(session: &str, origin: &str, kind: CheckpointKind) -> Result<Disc
 /// them, with their partial downloads, as orphaned. When `new` already has
 /// a checkpoint for the same server, the two are merged, `old`'s jobs
 /// first. A checkpoint that can't be moved stays where it was.
-pub fn rename_session(old: &str, new: &str, origin: &str) -> Vec<String> {
+pub fn rename_session(old: &str, new: &str, origin: &str) -> RenameOutcome {
+    let mut outcome = RenameOutcome::default();
     if old == new {
-        return Vec::new();
+        return outcome;
     }
-    [CheckpointKind::Download, CheckpointKind::Upload]
-        .into_iter()
-        .filter_map(|kind| {
-            rename_one(old, new, origin, kind).err().map(|e| {
-                format!(
-                    "could not move the {} checkpoint to `{new}`: {e}",
-                    kind.as_str()
-                )
-            })
-        })
-        .collect()
+    for kind in [CheckpointKind::Download, CheckpointKind::Upload] {
+        match rename_one(old, new, origin, kind) {
+            Ok(true) => outcome.moved.push(kind),
+            Ok(false) => {}
+            Err(e) => outcome.failures.push(format!(
+                "could not move the {} checkpoint to `{new}`: {e}",
+                kind.as_str()
+            )),
+        }
+    }
+    outcome
 }
 
-/// [`rename_session`] for one direction.
+/// What [`rename_session`] did.
+#[derive(Debug, Default)]
+pub struct RenameOutcome {
+    /// The directions whose checkpoint is now under the new name. For any
+    /// other, a checkpoint found there is some other batch's.
+    pub moved: Vec<CheckpointKind>,
+    pub failures: Vec<String>,
+}
+
+/// [`rename_session`] for one direction. `false` when `old` has no
+/// checkpoint to move.
 ///
 /// Both names' locks are held throughout; another blink holding either
 /// means its batch is using that file, and it isn't moved from under it.
-fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Result<()> {
+fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Result<bool> {
     let in_use = || BlinkError::other("another blink is using it");
     let _old_lock = StoreLock::try_take(old, origin, kind)?.ok_or_else(in_use)?;
     let _new_lock = StoreLock::try_take(new, origin, kind)?.ok_or_else(in_use)?;
     let Some(mut cp) = Checkpoint::load(old, origin, kind)? else {
-        return Ok(());
+        return Ok(false);
     };
     // Unreadable is an error here, not "absent": writing over it would
     // destroy whatever it holds.
@@ -1076,7 +1087,8 @@ fn rename_one(old: &str, new: &str, origin: &str, kind: CheckpointKind) -> Resul
     }
     cp.session = new.to_string();
     cp.flush()?;
-    Checkpoint::remove(old, origin, kind)
+    Checkpoint::remove(old, origin, kind)?;
+    Ok(true)
 }
 
 /// Whether a checkpoint write is owed right now.
@@ -2423,7 +2435,11 @@ mod rename_tests {
         save("old", TEST_ORIGIN, CheckpointKind::Download, &["a"]);
         save("old", TEST_ORIGIN, CheckpointKind::Upload, &["b"]);
 
-        assert!(rename_session("old", "new", TEST_ORIGIN).is_empty());
+        assert!(
+            rename_session("old", "new", TEST_ORIGIN)
+                .failures
+                .is_empty()
+        );
 
         for kind in [CheckpointKind::Download, CheckpointKind::Upload] {
             assert_eq!(remote_paths("old", TEST_ORIGIN, kind), None);
@@ -2440,7 +2456,11 @@ mod rename_tests {
         save("old", TEST_ORIGIN, CheckpointKind::Download, &["a"]);
         save("new", TEST_ORIGIN, CheckpointKind::Download, &["b"]);
 
-        assert!(rename_session("old", "new", TEST_ORIGIN).is_empty());
+        assert!(
+            rename_session("old", "new", TEST_ORIGIN)
+                .failures
+                .is_empty()
+        );
 
         assert_eq!(
             remote_paths("new", TEST_ORIGIN, CheckpointKind::Download),
@@ -2464,7 +2484,11 @@ mod rename_tests {
             &["a"],
         );
 
-        assert!(rename_session("old", "new", TEST_ORIGIN).is_empty());
+        assert!(
+            rename_session("old", "new", TEST_ORIGIN)
+                .failures
+                .is_empty()
+        );
 
         assert!(remote_paths("old", "other@elsewhere:22", CheckpointKind::Download).is_some());
         assert_eq!(
@@ -2482,7 +2506,7 @@ mod rename_tests {
         let dest = Checkpoint::path_for("new", TEST_ORIGIN, CheckpointKind::Download).unwrap();
         std::fs::write(&dest, "{ not json").unwrap();
 
-        let failures = rename_session("old", "new", TEST_ORIGIN);
+        let failures = rename_session("old", "new", TEST_ORIGIN).failures;
 
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(remote_paths("old", TEST_ORIGIN, CheckpointKind::Download).is_some());
@@ -2494,7 +2518,11 @@ mod rename_tests {
         let _home = paths::test_home();
         save("same", TEST_ORIGIN, CheckpointKind::Download, &["a"]);
 
-        assert!(rename_session("same", "same", TEST_ORIGIN).is_empty());
+        assert!(
+            rename_session("same", "same", TEST_ORIGIN)
+                .failures
+                .is_empty()
+        );
 
         assert!(remote_paths("same", TEST_ORIGIN, CheckpointKind::Download).is_some());
     }
@@ -3295,7 +3323,7 @@ mod audit2_tests {
         assert!(offers_for("s", TEST_ORIGIN).is_empty());
         let e = discard("s", TEST_ORIGIN, kind).unwrap_err().to_string();
         assert!(e.contains("another blink"), "{e}");
-        let failures = rename_session("s", "t", TEST_ORIGIN);
+        let failures = rename_session("s", "t", TEST_ORIGIN).failures;
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             Checkpoint::load("s", TEST_ORIGIN, kind).unwrap().is_some(),

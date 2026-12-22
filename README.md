@@ -19,7 +19,9 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
   the server would take. Keys load in the OpenSSH, PKCS#8 and legacy PEM
   formats, except an *encrypted* ECDSA key in legacy PEM (`BEGIN EC PRIVATE
   KEY`), which the SSH library can't read: `ssh-keygen -p -f <key>`
-  rewrites it in the OpenSSH format, and blink's error says so
+  rewrites it in the OpenSSH format, and blink's error says so. The same
+  goes for any legacy PEM key encrypted with something other than
+  AES-128-CBC, such as OpenSSL's AES-256
 - **SCP** as transparent SFTP — matches OpenSSH 9.0+ behavior, full feature parity
 - **FTP** with anonymous and password auth — *unencrypted*, and blink says
   so on every connect (see [Security](#protocol)). Prefer FTPS or SFTP

@@ -104,7 +104,8 @@ impl App {
         for cp in self.active_checkpoints.values_mut() {
             cp.release();
         }
-        for failure in crate::checkpoint::rename_session(old, new, origin) {
+        let outcome = crate::checkpoint::rename_session(old, new, origin);
+        for failure in outcome.failures {
             self.push_log(LogLevel::Warn, failure);
         }
         let kinds: Vec<CheckpointKind> = self.active_checkpoints.keys().copied().collect();
@@ -113,13 +114,20 @@ impl App {
                 continue;
             }
             // Not moved, the warning above says why: it keeps writing under
-            // the old name, where it can at least be found.
-            let name = match Checkpoint::load(new, origin, kind) {
-                Ok(Some(moved)) => {
+            // the old name, where it can at least be found. Nothing is
+            // loaded from the new name then: a checkpoint there is another
+            // batch's, and this one's job indexes marked its files done.
+            let moved = if outcome.moved.contains(&kind) {
+                Checkpoint::load(new, origin, kind).ok().flatten()
+            } else {
+                None
+            };
+            let name = match moved {
+                Some(moved) => {
                     self.active_checkpoints.insert(kind, moved);
                     new
                 }
-                _ => old,
+                None => old,
             };
             match StoreLock::try_take(name, origin, kind) {
                 Ok(Some(lock)) => {
@@ -970,5 +978,62 @@ fn enqueue_checkpoint_job(
             },
             None,
         ) => manager.enqueue_upload(local_path, remote_path),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod move_tests {
+    use super::*;
+    use crate::checkpoint::{CheckpointJob, JobStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The new name can already have another batch's checkpoint. When the
+    /// move failed, that one was taken for the moved one, and this batch's
+    /// finished jobs marked its files done, so a resume skipped them.
+    #[test]
+    fn a_failed_move_leaves_the_other_batch_alone() {
+        const ORIGIN: &str = "me@host:22";
+        let kind = CheckpointKind::Download;
+        let home = crate::paths::test_home();
+        let batch = |session: &str, file: &str| {
+            let job = CheckpointJob::Download {
+                remote_path: format!("/r/{file}"),
+                local_path: format!("/l/{file}").into(),
+                status: JobStatus::Pending,
+            };
+            let mut cp = Checkpoint::new(session, ORIGIN, kind, vec![job]);
+            cp.flush().unwrap();
+            // Its lock file exists, as after any batch.
+            StoreLock::try_take(session, ORIGIN, kind).unwrap().unwrap();
+            cp
+        };
+        let mine = batch("old", "mine");
+        batch("new", "other");
+        let mut a = App::new(
+            crate::config::Config::default(),
+            crate::theme::Theme::load("dracula").unwrap(),
+        );
+        a.active_checkpoints.insert(kind, mine);
+
+        // No new file can be made, so the move fails.
+        let dir = home.path().join("checkpoints");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        a.move_checkpoints("old", "new", ORIGIN);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            a.log.iter().any(|l| l.message.contains("could not move")),
+            "the move must fail for this test to mean anything"
+        );
+
+        let cp = a.active_checkpoints.get_mut(&kind).unwrap();
+        cp.mark_done(0);
+        cp.flush().unwrap();
+
+        let status = |session: &str| {
+            let cp = Checkpoint::load(session, ORIGIN, kind).unwrap().unwrap();
+            cp.jobs[0].status()
+        };
+        assert_eq!(status("new"), JobStatus::Pending, "not this batch's");
+        assert_eq!(status("old"), JobStatus::Done);
     }
 }

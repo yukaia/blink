@@ -267,8 +267,10 @@ impl App {
         // navigation landed before the read_dir finishes. A refresh keeps
         // the rows, and so the cursor, until the new ones arrive.
         if path != self.local_listed {
-            self.local
-                .set_entries(parent_row(std::path::Path::new(&path)));
+            self.local.set_entries(arrange_rows(
+                Vec::new(),
+                std::path::Path::new(&path).parent().is_some(),
+            ));
             self.local_listed = path.clone();
         }
 
@@ -290,21 +292,30 @@ impl App {
     }
 }
 
-/// The `..` row, for a directory that has a parent. The root has none, as
-/// on the remote side.
-fn parent_row(dir: &std::path::Path) -> Vec<PaneEntry> {
-    if dir.parent().is_some() {
-        vec![PaneEntry::parent()]
-    } else {
-        Vec::new()
+/// A pane's rows in order: the `..` row, for a directory that has a parent
+/// (the root has none), then directories, then files, each group by name.
+///
+/// Both panes order their rows here. The parent row goes in after the sort:
+/// sorted with the folders, it fell below any whose name starts with a
+/// character before `.`, such as `#tmp` or `-build`.
+pub(super) fn arrange_rows(mut entries: Vec<PaneEntry>, has_parent: bool) -> Vec<PaneEntry> {
+    // Sort on what the user reads, so the pane is ordered the way it looks.
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.display_name.cmp(&b.display_name),
+    });
+    if has_parent {
+        entries.insert(0, PaneEntry::parent());
     }
+    entries
 }
 
 /// The local pane's rows for `dir`: the parent row, then directories, then
 /// files, each group in name order. With how many entries couldn't be read
 /// and were left out, which used to be dropped without a word.
 fn read_local_entries(dir: &std::path::Path) -> std::io::Result<(Vec<PaneEntry>, usize)> {
-    let mut entries = parent_row(dir);
+    let mut entries = Vec::new();
     let mut unreadable = 0;
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else {
@@ -327,14 +338,7 @@ fn read_local_entries(dir: &std::path::Path) -> std::io::Result<(Vec<PaneEntry>,
             if is_dir { 0 } else { meta.len() },
         ));
     }
-    // Directories first, then alpha within each group — ordered by what
-    // the user reads, matching the remote pane.
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.display_name.cmp(&b.display_name),
-    });
-    Ok((entries, unreadable))
+    Ok((arrange_rows(entries, dir.parent().is_some()), unreadable))
 }
 
 // Unix only: what they test is symlinks and the `/` root. Gated per test,
@@ -342,6 +346,20 @@ fn read_local_entries(dir: &std::path::Path) -> std::io::Result<(Vec<PaneEntry>,
 #[cfg(all(test, unix))]
 mod tests {
     use super::read_local_entries;
+
+    #[test]
+    fn the_parent_row_is_first_whatever_the_folders_are_called() {
+        let home = crate::paths::test_home();
+        for name in ["-build", "#tmp", " lead", "normal"] {
+            std::fs::create_dir(home.path().join(name)).unwrap();
+        }
+        std::fs::write(home.path().join("!file"), b"").unwrap();
+
+        let (entries, _) = read_local_entries(home.path()).unwrap();
+
+        let names: Vec<&str> = entries.iter().map(|e| e.raw_name.as_str()).collect();
+        assert_eq!(names, ["..", " lead", "#tmp", "-build", "normal", "!file"]);
+    }
 
     /// `DirEntry::metadata` describes a symlink, not what it points at, so
     /// a link to a folder was listed as a file a few bytes long: it could

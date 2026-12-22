@@ -47,6 +47,8 @@ use crate::paths;
 /// Maximum session file size accepted on load (64 KiB).
 const MAX_SESSION_BYTES: u64 = 64 * 1024;
 
+const EMPTY_HOST: &str = "session.host must not be empty";
+
 /// What a port that can't be used is told.
 const PORT_RANGE: &str = "session.port must be a number from 1 to 65535";
 
@@ -323,6 +325,9 @@ impl Session {
         if self.name.trim().is_empty() {
             return Err(BlinkError::config("session.name must not be empty"));
         }
+        if self.host.trim().is_empty() {
+            return Err(BlinkError::config(EMPTY_HOST));
+        }
         if self.port == 0 {
             return Err(BlinkError::config(PORT_RANGE));
         }
@@ -519,6 +524,10 @@ impl Session {
             .ok_or_else(|| BlinkError::config("missing session.host"))?
             .to_string();
         validate_network_field("host", &host)?;
+        // As `validate` refuses it: it loaded, and failed only at connect.
+        if host.trim().is_empty() {
+            return Err(BlinkError::config(EMPTY_HOST));
+        }
 
         // A missing or empty port is the protocol's default. One that is
         // there and isn't a port is refused: falling back to the default
@@ -1248,6 +1257,26 @@ mod tests {
         // Either half alone is enough on a server that terminates on one.
         for bad in ["ftp://host/pub%0Aevil", "ftp://host/pub%0Devil"] {
             assert!(Session::from_url(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn an_empty_host_neither_loads_nor_saves() {
+        let home = crate::paths::test_home();
+        let path = home.path().join("x.ini");
+        for host in ["", "   "] {
+            std::fs::write(
+                &path,
+                format!("[session]\nname = x\nprotocol = sftp\nhost ={host}\n"),
+            )
+            .unwrap();
+            let err = Session::load_from(&path).unwrap_err().to_string();
+            assert!(err.contains("host must not be empty"), "{err}");
+
+            let mut s = Session::from_url("sftp://me@h.example").unwrap();
+            s.host = host.into();
+            let err = s.validate().unwrap_err().to_string();
+            assert!(err.contains("host must not be empty"), "{err}");
         }
     }
 
