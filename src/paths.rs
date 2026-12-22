@@ -526,6 +526,26 @@ pub fn hashed_file_name(name: &str, hash: &[u8; 32], suffix: &str) -> String {
     stem + &tail
 }
 
+/// Read `path`, refusing anything larger than `max` bytes. `what` names the
+/// file in that refusal: "config file".
+///
+/// Opens, then reads at most one byte too many, rather than checking the
+/// size first: the file cannot grow in between. I/O errors pass through
+/// unchanged, so callers can still tell `NotFound` (first run) from a real
+/// failure.
+pub(crate) fn read_capped(path: &Path, max: u64, what: &str) -> Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut raw = String::new();
+    file.take(max + 1).read_to_string(&mut raw)?;
+    if raw.len() as u64 > max {
+        return Err(BlinkError::config(format!(
+            "{what} is too large (limit is {max} bytes)"
+        )));
+    }
+    Ok(raw)
+}
+
 /// Atomically and durably replace `path` with what `write` puts in a file:
 /// write a temp file beside it, `sync_all`, rename it over `path`, then
 /// [`sync_parent_dir`]. Without the syncs, a power loss between the rename
@@ -708,6 +728,29 @@ fn fallback_root(system_drive: Option<&str>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_read_takes_a_file_up_to_the_cap_and_refuses_one_over() {
+        let home = test_home();
+        let path = home.path().join("f");
+        std::fs::write(&path, "x".repeat(16)).unwrap();
+        assert_eq!(read_capped(&path, 17, "test file").unwrap().len(), 16);
+        assert_eq!(read_capped(&path, 16, "test file").unwrap().len(), 16);
+        assert_eq!(
+            read_capped(&path, 15, "test file").unwrap_err().to_string(),
+            "config error: test file is too large (limit is 15 bytes)"
+        );
+    }
+
+    #[test]
+    fn a_capped_read_of_a_missing_file_reports_not_found() {
+        let home = test_home();
+        let err = read_capped(&home.path().join("none"), 64, "test file").unwrap_err();
+        assert!(
+            matches!(err, BlinkError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+            "callers distinguish first-run from a real failure: {err:?}",
+        );
+    }
 
     // -- atomic_write -------------------------------------------------------
 

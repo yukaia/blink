@@ -379,11 +379,7 @@ impl App {
             return;
         };
         let tx = self.app_event_tx.clone();
-        let from_label = from
-            .rsplit('/')
-            .find(|s| !s.is_empty())
-            .unwrap_or(&from)
-            .to_string();
+        let from_label = crate::transport::remote_name(&from);
         self.push_log(LogLevel::Info, format!("renaming: {from_label}"));
         let connection = self.connection;
         tokio::spawn(async move {
@@ -445,11 +441,7 @@ impl App {
             return;
         };
         let tx = self.app_event_tx.clone();
-        let label = path
-            .rsplit('/')
-            .find(|s| !s.is_empty())
-            .unwrap_or(&path)
-            .to_string();
+        let label = crate::transport::remote_name(&path);
         self.push_log(LogLevel::Info, format!("mkdir: {label}"));
         let connection = self.connection;
         tokio::spawn(async move {

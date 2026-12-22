@@ -82,8 +82,8 @@ impl App {
         self.start_uploads(entries);
     }
 
-    /// Log `count` local entries left out of an upload because their names
-    /// are not valid UTF-8 — the same reason a directory upload skips them.
+    /// Log `count` local entries left out of an upload, picked or met in a
+    /// folder walk, because their names are not valid UTF-8.
     pub(super) fn report_lossy_names(&mut self, count: usize) {
         let noun = if count == 1 { "entry" } else { "entries" };
         self.push_log(

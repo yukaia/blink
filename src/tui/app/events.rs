@@ -352,16 +352,8 @@ impl App {
                 if connection != self.connection {
                     return;
                 }
-                let from_name = from
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(&from)
-                    .to_string();
-                let to_name = to
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(&to)
-                    .to_string();
+                let from_name = crate::transport::remote_name(&from);
+                let to_name = crate::transport::remote_name(&to);
                 self.push_log(
                     LogLevel::Success,
                     format!("renamed: {from_name} → {to_name}"),
@@ -378,7 +370,7 @@ impl App {
                     return;
                 }
                 // By name, as the line that says it worked does.
-                let name = from.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&from);
+                let name = crate::transport::remote_name(&from);
                 self.push_log(LogLevel::Error, format!("rename {name} failed: {error}"));
             }
             AppEvent::LinkResolved {
@@ -405,11 +397,7 @@ impl App {
                 if connection != self.connection {
                     return;
                 }
-                let name = path
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(&path)
-                    .to_string();
+                let name = crate::transport::remote_name(&path);
                 self.push_log(LogLevel::Success, format!("created: {name}"));
                 let dir = self.remote.path.clone();
                 self.refresh_remote_pane(dir);
@@ -422,11 +410,7 @@ impl App {
                 if connection != self.connection {
                     return;
                 }
-                let name = path
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(&path)
-                    .to_string();
+                let name = crate::transport::remote_name(&path);
                 self.push_log(LogLevel::Error, format!("mkdir {name} failed: {error}"));
             }
             AppEvent::Deleted { connection, name } => {
@@ -505,18 +489,7 @@ impl App {
                 }
                 self.report_unsafe_names(unsafe_skipped);
                 if unencodable_skipped > 0 {
-                    let noun = if unencodable_skipped == 1 {
-                        "entry"
-                    } else {
-                        "entries"
-                    };
-                    self.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "skipped {unencodable_skipped} {noun} whose name is not \
-                             valid UTF-8 and has no faithful remote form"
-                        ),
-                    );
+                    self.report_lossy_names(unencodable_skipped);
                 }
                 if symlinks_skipped > 0 {
                     let noun = if symlinks_skipped == 1 {

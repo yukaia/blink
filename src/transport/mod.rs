@@ -1289,6 +1289,12 @@ pub(crate) fn parent_remote(path: &str) -> String {
     }
 }
 
+/// The last component of a remote path, a trailing slash ignored. A path with
+/// none (`/`, or empty) comes back as it is.
+pub(crate) fn remote_name(path: &str) -> &str {
+    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
+}
+
 /// In-memory mock transport for testing transfer logic without a real server.
 ///
 /// Stores files in a `HashMap<String, Vec<u8>>` keyed by remote path.
@@ -1589,11 +1595,7 @@ pub(crate) mod mock {
             let files = self.files.lock().unwrap();
             let dirs = self.dirs.lock().unwrap();
             if let Some(data) = files.get(remote_path) {
-                let name = remote_path
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(remote_path)
-                    .to_string();
+                let name = super::remote_name(remote_path).to_string();
                 return Ok(Some(RemoteEntry::new(
                     name,
                     EntryKind::File,
@@ -1603,11 +1605,7 @@ pub(crate) mod mock {
                 )));
             }
             if dirs.contains(&remote_path.to_string()) {
-                let name = remote_path
-                    .rsplit('/')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(remote_path)
-                    .to_string();
+                let name = super::remote_name(remote_path).to_string();
                 return Ok(Some(RemoteEntry::new(
                     name,
                     EntryKind::Directory,
@@ -2639,6 +2637,16 @@ mod tests {
     #[test]
     fn join_root_base() {
         assert_eq!(join_remote("/", "etc").as_deref(), Some("/etc"));
+    }
+
+    // remote_name
+    #[test]
+    fn remote_name_is_the_last_component() {
+        assert_eq!(remote_name("/home/user/docs"), "docs");
+        assert_eq!(remote_name("/home/user/docs//"), "docs");
+        assert_eq!(remote_name("file.txt"), "file.txt");
+        assert_eq!(remote_name("/"), "/");
+        assert_eq!(remote_name(""), "");
     }
 
     // parent_remote
