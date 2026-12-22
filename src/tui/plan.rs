@@ -575,11 +575,16 @@ pub async fn find_upload_conflicts(
             conflicts.extend(entries.into_iter().map(|(i, _)| i));
             continue;
         }
+        let listed: std::collections::HashSet<&str> = listing
+            .entries
+            .iter()
+            .map(|e| e.raw_name.as_str())
+            .collect();
         for (i, name) in entries {
             // Compare against the server's own bytes: the upload will address
             // `name` verbatim, so the sanitized form could both miss a real
             // collision and invent one that isn't there.
-            if listing.entries.iter().any(|e| e.raw_name == name) {
+            if listed.contains(name.as_str()) {
                 conflicts.push(i);
             }
         }
