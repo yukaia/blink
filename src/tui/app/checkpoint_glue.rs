@@ -214,6 +214,7 @@ impl App {
         // enqueue, but by then they would be in the checkpoint as `pending`
         // with nothing to run them — and a checkpoint with pending entries
         // blocks `r` for the rest of the session.
+        let plan = plan.into_iter().map(checkpoint_job).collect();
         let plan = self.drop_duplicate_destinations(&manager, plan);
         if plan.is_empty() {
             return;
@@ -243,32 +244,6 @@ impl App {
         // ---- checkpoint: write before first enqueue so the file exists
         // even if the app is killed on the first transfer. ---------------
         let (session_name, origin) = self.checkpoint_key();
-
-        let ck_jobs: Vec<CheckpointJob> = plan
-            .iter()
-            .map(|pj| match pj {
-                PlannedJob::Mkdir { remote_path } => CheckpointJob::Mkdir {
-                    remote_path: remote_path.clone(),
-                    status: JobStatus::Pending,
-                },
-                PlannedJob::Download {
-                    remote_path,
-                    local_path,
-                } => CheckpointJob::Download {
-                    remote_path: remote_path.clone(),
-                    local_path: local_path.clone(),
-                    status: JobStatus::Pending,
-                },
-                PlannedJob::Upload {
-                    local_path,
-                    remote_path,
-                } => CheckpointJob::Upload {
-                    local_path: local_path.clone(),
-                    remote_path: remote_path.clone(),
-                    status: JobStatus::Pending,
-                },
-            })
-            .collect();
 
         // Append to the checkpoint already tracking this direction, if there
         // is one. Overwriting it — which is what a fresh `Checkpoint::new`
@@ -342,7 +317,7 @@ impl App {
         let Some(cp) = self.active_checkpoints.get_mut(&ck_kind) else {
             return;
         };
-        let base = match cp.append(ck_jobs) {
+        let base = match cp.append(plan.clone()) {
             Ok(base) => base,
             Err(e) => {
                 if cp.jobs.is_empty() {
@@ -403,42 +378,8 @@ impl App {
                 dropped += 1;
                 continue;
             }
-            let is_mkdir = matches!(job, PlannedJob::Mkdir { .. });
-            let job_id = match (job, batch_id) {
-                (PlannedJob::Mkdir { remote_path }, Some(b)) => {
-                    manager.enqueue_mkdir_batched(remote_path, b)
-                }
-                (PlannedJob::Mkdir { remote_path }, None) => manager.enqueue_mkdir(remote_path),
-                (
-                    PlannedJob::Download {
-                        remote_path,
-                        local_path,
-                    },
-                    Some(b),
-                ) => manager.enqueue_download_batched(remote_path, local_path, b),
-                (
-                    PlannedJob::Download {
-                        remote_path,
-                        local_path,
-                    },
-                    None,
-                ) => manager.enqueue_download(remote_path, local_path),
-                (
-                    PlannedJob::Upload {
-                        local_path,
-                        remote_path,
-                    },
-                    Some(b),
-                ) => manager.enqueue_upload_batched(local_path, remote_path, b),
-                (
-                    PlannedJob::Upload {
-                        local_path,
-                        remote_path,
-                    },
-                    None,
-                ) => manager.enqueue_upload(local_path, remote_path),
-            };
-            match job_id {
+            let is_mkdir = matches!(job, CheckpointJob::Mkdir { .. });
+            match enqueue_checkpoint_job(&manager, job, batch_id) {
                 Ok(id) => {
                     self.checkpoint_job_map.insert(id, (ck_kind, base + cp_idx));
                     if let Some(b) = batch_id {
@@ -518,7 +459,7 @@ impl App {
                     self.waiting_jobs.remove(&kind);
                     break;
                 };
-                match enqueue_checkpoint_job(&manager, &job, batch_id) {
+                match enqueue_checkpoint_job(&manager, job, batch_id) {
                     Ok(id) => {
                         self.checkpoint_job_map.insert(id, (kind, cp_idx));
                         if let Some(b) = batch_id {
@@ -656,8 +597,8 @@ impl App {
     fn drop_duplicate_destinations(
         &mut self,
         manager: &TransferManager,
-        plan: Vec<PlannedJob>,
-    ) -> Vec<PlannedJob> {
+        plan: Vec<CheckpointJob>,
+    ) -> Vec<CheckpointJob> {
         let mut seen = std::collections::HashSet::new();
         let mut already_live = 0usize;
         let mut kept = Vec::with_capacity(plan.len());
@@ -677,18 +618,7 @@ impl App {
             })
             .collect();
         for job in plan {
-            let key = match &job {
-                PlannedJob::Mkdir { .. } => None,
-                PlannedJob::Download {
-                    remote_path,
-                    local_path,
-                } => destination_key(Direction::Download, remote_path, local_path),
-                PlannedJob::Upload {
-                    local_path,
-                    remote_path,
-                } => destination_key(Direction::Upload, remote_path, local_path),
-            };
-            let Some(key) = key else {
+            let Some(key) = checkpoint_job_destination(&job) else {
                 kept.push(job);
                 continue;
             };
@@ -698,13 +628,13 @@ impl App {
             }
             if !seen.insert(key) {
                 let (verb, source) = match &job {
-                    PlannedJob::Download { remote_path, .. } => {
+                    CheckpointJob::Download { remote_path, .. } => {
                         ("downloading", remote_path.clone())
                     }
-                    PlannedJob::Upload { local_path, .. } => {
+                    CheckpointJob::Upload { local_path, .. } => {
                         ("uploading", local_path.display().to_string())
                     }
-                    PlannedJob::Mkdir { .. } => unreachable!("mkdirs have no key"),
+                    CheckpointJob::Mkdir { .. } => unreachable!("mkdirs have no key"),
                 };
                 self.push_log(
                     LogLevel::Warn,
@@ -896,6 +826,33 @@ impl App {
     }
 }
 
+/// The checkpoint entry for a planned job, not started yet.
+fn checkpoint_job(job: PlannedJob) -> CheckpointJob {
+    let status = JobStatus::Pending;
+    match job {
+        PlannedJob::Mkdir { remote_path } => CheckpointJob::Mkdir {
+            remote_path,
+            status,
+        },
+        PlannedJob::Download {
+            remote_path,
+            local_path,
+        } => CheckpointJob::Download {
+            remote_path,
+            local_path,
+            status,
+        },
+        PlannedJob::Upload {
+            local_path,
+            remote_path,
+        } => CheckpointJob::Upload {
+            local_path,
+            remote_path,
+            status,
+        },
+    }
+}
+
 /// The undone entries of `cp` — pending, or started and never finished — as
 /// a plan to queue again.
 fn resume_plan(cp: &Checkpoint) -> Vec<PlannedJob> {
@@ -957,10 +914,10 @@ fn checkpoint_job_target(job: &CheckpointJob) -> Option<(Direction, String)> {
 /// Queue one checkpoint entry as a transfer job, in `batch_id` if it has one.
 fn enqueue_checkpoint_job(
     manager: &TransferManager,
-    job: &CheckpointJob,
+    job: CheckpointJob,
     batch_id: Option<u64>,
 ) -> Result<u64, EnqueueError> {
-    match (job.clone(), batch_id) {
+    match (job, batch_id) {
         (CheckpointJob::Mkdir { remote_path, .. }, Some(b)) => {
             manager.enqueue_mkdir_batched(remote_path, b)
         }

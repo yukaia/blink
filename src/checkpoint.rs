@@ -193,9 +193,8 @@ impl CheckpointKind {
 /// The three states map directly onto the crash-safety guarantee described in
 /// the module doc: writing `in_progress` before the transfer starts means a
 /// crash always leaves a recoverable state on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum JobStatus {
     /// Job has not been handed to the dispatcher yet (or was re-queued after
     /// a resume).
@@ -3335,7 +3334,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod audit2_tests {
+mod lock_and_validation_tests {
     use super::*;
 
     fn up(n: usize, status: JobStatus) -> CheckpointJob {

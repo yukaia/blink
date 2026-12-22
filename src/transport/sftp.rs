@@ -1878,11 +1878,7 @@ impl Transport for SftpTransport {
             },
         };
         let kind = entry_kind(&attrs);
-        let raw_name = remote_path
-            .rsplit('/')
-            .find(|s| !s.is_empty())
-            .unwrap_or(remote_path)
-            .to_string();
+        let raw_name = super::remote_name(remote_path).to_string();
         Ok(Some(RemoteEntry::new(
             raw_name,
             kind,

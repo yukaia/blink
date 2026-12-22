@@ -40,7 +40,6 @@
 //! only in memory.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -497,15 +496,7 @@ impl Session {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        // Enforce a size limit before reading.
-        let file = fs::File::open(path)?;
-        let mut raw = String::new();
-        file.take(MAX_SESSION_BYTES + 1).read_to_string(&mut raw)?;
-        if raw.len() as u64 > MAX_SESSION_BYTES {
-            return Err(BlinkError::config(format!(
-                "session file is too large (limit is {MAX_SESSION_BYTES} bytes)"
-            )));
-        }
+        let raw = paths::read_capped(path, MAX_SESSION_BYTES, "session file")?;
 
         // A byte-order mark glues itself to the first header, as in
         // `config.rs`.

@@ -32,7 +32,6 @@
 //! `TOKYO-NIGHT` are the same theme, and `My Theme.ini` is `my-theme`.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -161,25 +160,13 @@ impl Theme {
     /// Parse one theme file. Its key is the file's stem as found on disk;
     /// [`load`](Self::load) replaces it with the normalised key.
     pub fn load_from(path: &Path) -> Result<Self> {
-        // Enforce a size limit before parsing so a large or malicious theme
-        // file cannot exhaust memory.
-        let read_error = |e: std::io::Error| BlinkError::config(format!("{}: {e}", path.display()));
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
+        let raw = paths::read_capped(path, MAX_THEME_BYTES, "theme file").map_err(|e| match e {
             // Bare, for `load_rgb` to tell apart.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e.into()),
-            Err(e) => return Err(read_error(e)),
-        };
-        let mut raw = String::new();
-        file.take(MAX_THEME_BYTES + 1)
-            .read_to_string(&mut raw)
-            .map_err(read_error)?;
-        if raw.len() as u64 > MAX_THEME_BYTES {
-            return Err(BlinkError::config(format!(
-                "{}: theme file is too large (limit is {MAX_THEME_BYTES} bytes)",
-                path.display()
-            )));
-        }
+            BlinkError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => e.into(),
+            BlinkError::Io(e) => BlinkError::config(format!("{}: {e}", path.display())),
+            BlinkError::Config(msg) => BlinkError::config(format!("{}: {msg}", path.display())),
+            other => other,
+        })?;
 
         // A byte-order mark glues itself to the first header, as in
         // `config.rs`.
@@ -620,6 +607,34 @@ fn cyberpunk_neon() -> Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both name the file, once; a missing one stays bare, which is how
+    /// `load_rgb` knows to try elsewhere.
+    #[test]
+    fn a_theme_that_cant_be_read_says_which_file() {
+        let home = crate::paths::test_home();
+        let path = home.path().join("big.ini");
+        std::fs::write(&path, "x".repeat(MAX_THEME_BYTES as usize + 1)).unwrap();
+        assert_eq!(
+            Theme::load_from(&path).unwrap_err().to_string(),
+            format!(
+                "config error: {}: theme file is too large (limit is 65536 bytes)",
+                path.display()
+            )
+        );
+
+        std::fs::write(&path, b"[colors]\n; \xff\n").unwrap();
+        let err = Theme::load_from(&path).unwrap_err().to_string();
+        let start = format!("config error: {}: ", path.display());
+        assert!(err.starts_with(&start), "{err}");
+        assert!(!err.contains("io error"), "{err}");
+
+        let err = Theme::load_from(&home.path().join("none.ini")).unwrap_err();
+        assert!(
+            matches!(err, BlinkError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn parse_color_valid() {

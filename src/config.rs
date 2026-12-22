@@ -19,7 +19,6 @@
 //! blink changes the file only through [`save_setting`], which edits the
 //! one line it's setting and leaves the rest alone.
 
-use std::fs;
 use std::path::Path;
 
 use ini::Ini;
@@ -139,7 +138,7 @@ impl Config {
     }
 
     fn parse_file(path: &Path) -> Result<(Self, Vec<String>)> {
-        let raw = read_capped(path, MAX_CONFIG_BYTES)?;
+        let raw = paths::read_capped(path, MAX_CONFIG_BYTES, "config file")?;
         // A byte-order mark (Notepad's "UTF-8 with BOM") glued itself to
         // the first header, so `[general]` wasn't found and every setting in
         // it was silently ignored.
@@ -274,7 +273,7 @@ pub fn save_setting(section: &str, key: &str, value: &str) -> Result<()> {
         )));
     }
     let path = paths::config_file()?;
-    let text = match read_capped(&path, MAX_CONFIG_BYTES) {
+    let text = match paths::read_capped(&path, MAX_CONFIG_BYTES, "config file") {
         Ok(text) => text,
         Err(BlinkError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => default_text(),
         Err(e) => {
@@ -400,25 +399,6 @@ fn set_in_text(text: &str, section: &str, key: &str, value: &str) -> String {
     format!("{bom}{}", lines.concat())
 }
 
-/// Read `path`, refusing anything larger than `max` bytes.
-///
-/// Uses the take() pattern (open then read) rather than metadata() +
-/// read_to_string() so the file cannot grow between the two syscalls. I/O
-/// errors pass through unchanged, so callers can still tell `NotFound`
-/// (first run) from a real failure.
-fn read_capped(path: &Path, max: u64) -> Result<String> {
-    use std::io::Read as _;
-    let file = fs::File::open(path)?;
-    let mut raw = String::new();
-    file.take(max + 1).read_to_string(&mut raw)?;
-    if raw.len() as u64 > max {
-        return Err(BlinkError::config(format!(
-            "config file is too large (limit is {max} bytes)"
-        )));
-    }
-    Ok(raw)
-}
-
 /// Validate a theme name from the config file.
 ///
 /// Theme names are used to build file paths (`themes_dir/<name>.ini`), so we
@@ -475,6 +455,7 @@ pub(crate) fn parse_bool(key: &str, s: &str) -> Result<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::fs;
 
     // -- mouse ------------------------------------------------------------------
 
@@ -631,52 +612,6 @@ pub(crate) mod tests {
         // Out of range has an obvious correction; a typo does not.
         let err = parallel_from("word", "banana").expect_err("not a number");
         assert!(err.to_string().contains("parallel_downloads"), "{err}");
-    }
-
-    // -- bounded reads -----------------------------------------------------
-    //
-    // `load_from` capped the file it parsed; `save` read the same file back
-    // with an unbounded `read_to_string` to preserve unknown keys. Same file,
-    // two different ideas of how big it may be.
-
-    /// A file of `bytes` bytes in `home`, which keeps it private to the
-    /// test and removes it afterwards.
-    fn tmp(home: &crate::paths::TestHome, bytes: usize) -> std::path::PathBuf {
-        let path = home.path().join("config.ini");
-        std::fs::write(&path, "x".repeat(bytes)).unwrap();
-        path
-    }
-
-    #[test]
-    fn a_file_within_the_cap_reads_back() {
-        let home = crate::paths::test_home();
-        let path = tmp(&home, 16);
-        let raw = read_capped(&path, MAX_CONFIG_BYTES).expect("must read");
-        assert_eq!(raw.len(), 16);
-    }
-
-    #[test]
-    fn a_file_at_the_cap_reads_back() {
-        let home = crate::paths::test_home();
-        let path = tmp(&home, MAX_CONFIG_BYTES as usize);
-        assert!(read_capped(&path, MAX_CONFIG_BYTES).is_ok());
-    }
-
-    #[test]
-    fn a_file_over_the_cap_is_refused() {
-        let home = crate::paths::test_home();
-        let path = tmp(&home, MAX_CONFIG_BYTES as usize + 1);
-        let err = read_capped(&path, MAX_CONFIG_BYTES).unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
-    }
-
-    #[test]
-    fn a_missing_file_reports_not_found() {
-        let err = read_capped(std::path::Path::new("/nonexistent/blink.ini"), 64).unwrap_err();
-        assert!(
-            matches!(err, BlinkError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
-            "callers distinguish first-run from a real failure: {err:?}",
-        );
     }
 
     // parse_bool

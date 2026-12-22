@@ -455,54 +455,51 @@ impl EventStream {
         let crossterm = self.crossterm.get_or_insert_with(CrosstermEventStream::new);
         loop {
             tokio::select! {
-                    // Bias the arms so keystrokes and app events drain before
-                    // the tick. Without this, a burst of app events under
-                    // sustained keypress can be starved by tokio's default
-                    // pseudo-random arm selection — the symptom is laggy
-                    // keyboard response while a recursive walk is feeding
-                    // events. Ordering: key → app → tick.
-                    biased;
-                    ev = crossterm.next() => {
-                        match ev {
-                            // The Windows console has no bracketed paste
-                            // (crossterm reads its input records), so a
-                            // paste arrives as keys: see `read_burst`.
-                            // Elsewhere it is turned on, and arrives whole.
-                            Some(Ok(CrosstermEvent::Key(k)))
-                                if cfg!(windows) && k.kind == KeyEventKind::Press =>
-                            {
-                                read_burst(k, crossterm, &mut self.queued);
-                                if let Some(ev) = self.queued.pop_front() {
-                                    return ev;
-                                }
+                // Bias the arms so keystrokes and app events drain before
+                // the tick. Without this, a burst of app events under
+                // sustained keypress can be starved by tokio's default
+                // pseudo-random arm selection — the symptom is laggy
+                // keyboard response while a recursive walk is feeding
+                // events. Ordering: key → app → tick.
+                biased;
+                ev = crossterm.next() => {
+                    match ev {
+                        // The Windows console has no bracketed paste
+                        // (crossterm reads its input records), so a
+                        // paste arrives as keys: see `read_burst`.
+                        // Elsewhere it is turned on, and arrives whole.
+                        Some(Ok(CrosstermEvent::Key(k)))
+                            if cfg!(windows) && k.kind == KeyEventKind::Press =>
+                        {
+                            read_burst(k, crossterm, &mut self.queued);
+                            if let Some(ev) = self.queued.pop_front() {
+                                return ev;
                             }
-                            Some(Ok(other)) => {
-                                if let Some(ev) = convert(other) {
-                                    return Ok(ev);
-                                }
+                        }
+                        Some(Ok(other)) => {
+                            if let Some(ev) = convert(other) {
+                                return Ok(ev);
                             }
-                            Some(Err(e)) => return Err(e.into()),
-                            // crossterm 0.29 never ends the stream. Were it
-                            // to, returning a tick would spin: the biased
-                            // select would find it ended again at once on
-                            // every call and never read an app event.
-                            None => return Err(std::io::Error::other(
-                                "the terminal's event stream ended",
-                            )
-                            .into()),
                         }
+                        Some(Err(e)) => return Err(e.into()),
+                        // crossterm 0.29 never ends the stream. Were it
+                        // to, returning a tick would spin: the biased
+                        // select would find it ended again at once on
+                        // every call and never read an app event.
+                        None => return Err(std::io::Error::other(
+                            "the terminal's event stream ended",
+                        )
+                        .into()),
                     }
-                    Some(ev) = self.app.recv() => {
-                        if matches!(ev, AppEvent::Transfer {
-                event: TransferEvent::Progress,
-                ..
-            }) {
-                            self.deferred = drain_progress(&mut self.app);
-                        }
-                        return Ok(Event::App(ev));
-                    }
-                    _ = self.tick.tick() => return Ok(Event::Tick),
                 }
+                Some(ev) = self.app.recv() => {
+                    if is_progress(&ev) {
+                        self.deferred = drain_progress(&mut self.app);
+                    }
+                    return Ok(Event::App(ev));
+                }
+                _ = self.tick.tick() => return Ok(Event::Tick),
+            }
         }
     }
 }
@@ -543,6 +540,17 @@ fn wanted_mouse(m: &MouseEvent) -> bool {
     }
 }
 
+/// Whether `ev` is a progress update, which means only "redraw".
+fn is_progress(ev: &AppEvent) -> bool {
+    matches!(
+        ev,
+        AppEvent::Transfer {
+            event: TransferEvent::Progress,
+            ..
+        }
+    )
+}
+
 /// Drop every immediately-available [`TransferEvent::Progress`] from `app`,
 /// returning the first non-progress event found (which must be handed back to
 /// the caller, not discarded) or `None` if the channel drained.
@@ -558,13 +566,7 @@ fn wanted_mouse(m: &MouseEvent) -> bool {
 /// waiting for the next tick.
 fn drain_progress(app: &mut mpsc::UnboundedReceiver<AppEvent>) -> Option<AppEvent> {
     while let Ok(ev) = app.try_recv() {
-        if matches!(
-            ev,
-            AppEvent::Transfer {
-                event: TransferEvent::Progress,
-                ..
-            }
-        ) {
+        if is_progress(&ev) {
             continue;
         }
         return Some(ev);

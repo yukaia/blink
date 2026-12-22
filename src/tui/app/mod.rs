@@ -1453,11 +1453,7 @@ fn build_remote_pane_entries(remote_entries: &[RemoteEntry], path: &str) -> Vec<
 /// carrying the server's own bytes; had only one been found, half the UI
 /// would still be rendering escape sequences from a listing.
 pub(crate) fn name_for_job(job: &TransferJob) -> String {
-    let from_remote = job
-        .remote_path
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or(&job.remote_path);
+    let from_remote = crate::transport::remote_name(&job.remote_path);
     let raw = if !from_remote.is_empty() {
         from_remote.to_string()
     } else {

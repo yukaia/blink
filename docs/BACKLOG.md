@@ -81,28 +81,7 @@ runs:
   escape sequences for entering and leaving the screen are covered;
   the rest would need a pseudo-terminal harness.
 
-## Findings from the code audit of 2026-12-21
-
-Every `.rs` file was read on its own. Nothing critical turned up. Line
-numbers are as of `eb034bd`. Rechecked on 2026-12-22, and the bugs fixed
-then. The duplication below was mostly, not wholly, rechecked.
-
-### Duplication
-
-- The size-capped read: `config::read_capped`, a copy in `session.rs`,
-  and `theme.rs`.
-- The six-arm enqueue match in `dispatch_plan` and
-  `enqueue_checkpoint_job`. `dispatch_plan` could call the latter with
-  its `ck_jobs`. The destination-key match in
-  `drop_duplicate_destinations` and `checkpoint_job_destination`.
-- `WalkComplete`'s unencodable message repeats `report_lossy_names`.
-- The basename idiom `.rsplit('/').find(|s| !s.is_empty())` is written
-  out about 7 times in `tui/app/events.rs` and `actions.rs`.
-- The `Progress` match pattern in `event.rs`, in both
-  `EventStream::next` and `drain_progress`. The `tokio::select!` body
-  there is mis-indented, and rustfmt skips macros.
-
-### Performance: measured, not worth changing
+## Performance: measured, not worth changing
 
 Release build, 2026-12-22. The two items that mattered are fixed. A frame
 is drawn at least every 100 ms, so these cost little:
@@ -112,8 +91,3 @@ is drawn at least every 100 ms, so these cost little:
 - A filter keystroke: 9 ms over 50,000 entries.
 - A log line arriving while the log is scrolled back: 0.8 ms with 500 long
   entries.
-
-### Nits
-
-- `checkpoint.rs`: `#[derive(Default)]` on its own line; a test module
-  named `audit2_tests`.
