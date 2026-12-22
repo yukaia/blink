@@ -615,7 +615,9 @@ pub(crate) async fn finish_download(
     local_path: &Path,
     counted: u64,
 ) -> crate::error::Result<()> {
-    let found = tokio::fs::symlink_metadata(part).await?;
+    let found = tokio::fs::symlink_metadata(part)
+        .await
+        .map_err(|e| crate::error::BlinkError::local_io("check", part, &e))?;
     // Ours when opened, but in a shared folder without the sticky bit
     // another user can replace a file they don't own; what goes into place
     // must still be the one blink wrote. See [`PartFile::owner`].
@@ -783,10 +785,13 @@ pub(crate) async fn open_upload_source(
                     local_path.display()
                 )));
             }
-            return Err(e.into());
+            return Err(BlinkError::local_io("open", local_path, &e));
         }
     };
-    let meta = file.metadata().await?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| BlinkError::local_io("check", local_path, &e))?;
     if !meta.is_file() {
         return Err(BlinkError::transport(format!(
             "{} is not a regular file — not uploading it",

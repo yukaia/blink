@@ -298,6 +298,21 @@ the git history for those.
 
 ### Fixed
 
+- **`kill` and a closed terminal end blink cleanly** (SIGTERM, SIGHUP).
+  They left the shell in raw mode on the alternate screen, and lost the
+  last moments of a batch's checkpoint.
+- **An SFTP connection that dropped before moving any file is retried** on
+  a new one, as any other is, instead of failing the job.
+- **Replacing a file on an SFTP server without `posix-rename`**: when the
+  server goes quiet part way, the error says where the old file may be.
+- **"passphrase incorrect" no longer greets a key's first prompt** after an
+  earlier connect was cancelled.
+- **Theme and session files with a byte-order mark load.**
+- **FTP downloads of unknown size** log what they received, not "0 B".
+- **Errors on local files name the file**: in transfers, known_hosts,
+  checkpoints and themes. Some said only "Permission denied".
+- **A certificate pin that couldn't be saved** is explained correctly: the
+  next connect asks again. It said any certificate would be trusted.
 - **A broken `dracula.ini` in the themes folder no longer crashes blink at
   startup.** It shadows the built-in theme blink falls back to, so the
   fallback failed too. The built-in is now used, with a warning.

@@ -494,7 +494,10 @@ impl Session {
             )));
         }
 
-        let ini = Ini::load_from_str(&raw)
+        // A byte-order mark glues itself to the first header, as in
+        // `config.rs`.
+        let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let ini = Ini::load_from_str(text)
             .map_err(|e| BlinkError::config(format!("{}: {e}", path.display())))?;
 
         let s = ini.section(Some("session")).ok_or_else(|| {
@@ -1910,6 +1913,14 @@ mod tests {
 
     /// An unrecognised value read as `false`, turning certificate checks
     /// back on without a word.
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let home = crate::paths::test_home();
+        let path = home.path().join("bom.ini");
+        fs::write(&path, format!("\u{FEFF}{MINIMAL}")).unwrap();
+        Session::load_from(&path).unwrap();
+    }
+
     #[test]
     fn accept_invalid_certs_must_be_yes_or_no() {
         let load = |v: &str| {

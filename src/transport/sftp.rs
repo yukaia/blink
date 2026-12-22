@@ -625,27 +625,36 @@ const SUBSYSTEM_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// timed-out SFTP `init` that said nothing of why. The answer is read here
 /// instead; the server sends it before any data, so nothing is lost by
 /// reading the channel before handing it over as a stream.
+///
+/// A connection found dead is `Disconnected`, so the dispatcher retries the
+/// job on a fresh one: a pooled connection the server dropped while idle is
+/// found out here when it has moved no file yet.
 async fn open_sftp_channel(
     handle: &Handle<KnownHostsHandler>,
     what: &str,
     scp: bool,
 ) -> Result<russh::Channel<client::Msg>> {
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| BlinkError::transport(format!("open {what}: {e}")))?;
+    let mut channel = handle.channel_open_session().await.map_err(|e| {
+        let msg = format!("open {what}: {e}");
+        match e {
+            // The server's answer, so it is there.
+            russh::Error::ChannelOpenFailure(_) => BlinkError::transport(msg),
+            _ => BlinkError::disconnected(msg),
+        }
+    })?;
     channel
         .request_subsystem(true, "sftp")
         .await
-        .map_err(|e| BlinkError::transport(format!("request sftp: {e}")))?;
+        .map_err(|e| BlinkError::disconnected(format!("request sftp: {e}")))?;
     let answer = tokio::time::timeout(SUBSYSTEM_REPLY_TIMEOUT, async {
         loop {
             match channel.wait().await {
-                Some(russh::ChannelMsg::Success) => return true,
+                Some(russh::ChannelMsg::Success) => return Some(true),
                 Some(
                     russh::ChannelMsg::Failure | russh::ChannelMsg::Close | russh::ChannelMsg::Eof,
-                )
-                | None => return false,
+                ) => return Some(false),
+                // Ended with no answer at all: the connection went.
+                None => return None,
                 // Window adjustments and the like, before the answer.
                 Some(_) => {}
             }
@@ -653,8 +662,11 @@ async fn open_sftp_channel(
     })
     .await;
     match answer {
-        Ok(true) => Ok(channel),
-        Ok(false) => Err(BlinkError::connect(sftp_refused(scp))),
+        Ok(Some(true)) => Ok(channel),
+        Ok(None) => Err(BlinkError::disconnected(format!(
+            "open {what}: the connection closed before SFTP started"
+        ))),
+        Ok(Some(false)) => Err(BlinkError::connect(sftp_refused(scp))),
         Err(_) => Err(BlinkError::connect(format!(
             "the server didn't answer the SFTP request within {} s",
             SUBSYSTEM_REPLY_TIMEOUT.as_secs()
@@ -1042,10 +1054,7 @@ impl SftpTransport {
         if self.transfer.is_none() {
             let channel = open_sftp_channel(&self.handle, "transfer session", self.scp).await?;
             let mut raw = RawSftpSession::new(channel.into_stream());
-            let version = raw
-                .init()
-                .await
-                .map_err(|e| BlinkError::transport(format!("init sftp: {e}")))?;
+            let version = raw.init().await.map_err(|e| map_sftp("init", "sftp", e))?;
 
             let fsync = version
                 .extensions
@@ -1331,7 +1340,10 @@ async fn pipelined_download(
                      then sent data from byte {off}"
                 )));
             }
-            local.write_all(&data).await?;
+            local
+                .write_all(&data)
+                .await
+                .map_err(|e| BlinkError::transport(format!("{label}: write the partial: {e}")))?;
             done += data.len() as u64;
             if let Some(tx) = progress {
                 let _ = tx.send(ProgressUpdate {
@@ -1356,7 +1368,10 @@ async fn pipelined_download(
         if data.is_empty() {
             break;
         }
-        local.write_all(&data).await?;
+        local
+            .write_all(&data)
+            .await
+            .map_err(|e| BlinkError::transport(format!("{label}: write the partial: {e}")))?;
         done += data.len() as u64;
         if let Some(tx) = progress {
             let _ = tx.send(ProgressUpdate {
@@ -1415,21 +1430,6 @@ async fn finalize_remote_rename(
     part: &str,
     dest: &str,
 ) -> Result<()> {
-    within_idle(
-        "rename",
-        dest,
-        finalize_remote_rename_unbounded(raw, posix_rename, part, dest),
-    )
-    .await
-}
-
-/// [`finalize_remote_rename`] without its deadline.
-async fn finalize_remote_rename_unbounded(
-    raw: &RawSftpSession,
-    posix_rename: bool,
-    part: &str,
-    dest: &str,
-) -> Result<()> {
     if posix_rename {
         // Payload is two SSH strings (u32 BE length + bytes): oldpath, newpath.
         let mut data = Vec::with_capacity(8 + part.len() + dest.len());
@@ -1438,48 +1438,81 @@ async fn finalize_remote_rename_unbounded(
             data.extend_from_slice(s.as_bytes());
         }
         use russh_sftp::protocol::Packet;
-        return match raw.extended("posix-rename@openssh.com", data).await {
-            Ok(Packet::Status(s)) if s.status_code == StatusCode::Ok => Ok(()),
-            Ok(Packet::Status(s)) => Err(map_sftp("posix-rename", dest, SftpError::Status(s))),
-            Ok(_) => Err(BlinkError::transport(format!(
-                "posix-rename {dest}: unexpected reply packet"
-            ))),
-            Err(e) => Err(map_sftp("posix-rename", dest, e)),
+        let replaced = async {
+            match raw.extended("posix-rename@openssh.com", data).await {
+                Ok(Packet::Status(s)) if s.status_code == StatusCode::Ok => Ok(()),
+                Ok(Packet::Status(s)) => Err(map_sftp("posix-rename", dest, SftpError::Status(s))),
+                Ok(_) => Err(BlinkError::transport(format!(
+                    "posix-rename {dest}: unexpected reply packet"
+                ))),
+                Err(e) => Err(map_sftp("posix-rename", dest, e)),
+            }
         };
+        return within_idle("posix-rename", dest, replaced).await;
     }
 
-    let refused = match raw.rename(part, dest).await {
-        Ok(_) => return Ok(()),
-        Err(e) => map_sftp("rename", dest, e),
+    // Each step has the deadline to itself. Under one for them all, a stall
+    // part way dropped the rest with the old file moved aside, and the error
+    // couldn't say so.
+    let rename = async |from: &str, to: &str| {
+        within_idle("rename", dest, async {
+            raw.rename(from, to)
+                .await
+                .map(|_| ())
+                .map_err(|e| map_sftp("rename", dest, e))
+        })
+        .await
     };
+    let Err(refused) = rename(part, dest).await else {
+        return Ok(());
+    };
+    // A dead connection won't recover by retrying.
+    if matches!(refused, BlinkError::Disconnected(_)) {
+        return Err(refused);
+    }
     // Only a file in the way is moved. Nothing there means the rename
     // failed for another reason, and a folder is not this rename's to
     // replace: moved aside, it would stay there, since it can't be removed
     // as a file is.
-    let in_the_way = raw
-        .lstat(dest)
+    let in_the_way = tokio::time::timeout(idle_timeout(), raw.lstat(dest))
         .await
-        .is_ok_and(|a| entry_kind(&a.attrs) != EntryKind::Directory);
+        .is_ok_and(|r| r.is_ok_and(|a| entry_kind(&a.attrs) != EntryKind::Directory));
     let aside = super::remote_aside_path(dest);
-    if !in_the_way || raw.rename(dest, &aside).await.is_err() {
+    if !in_the_way {
         return Err(refused);
     }
-    match raw.rename(part, dest).await {
-        Ok(_) => {
-            if let Err(e) = raw.remove(&aside).await {
+    // A step that got no answer may still have been carried out.
+    let maybe_aside = |e: BlinkError| {
+        BlinkError::transport(format!(
+            "{e}; the file it was replacing may now be at {aside}"
+        ))
+    };
+    match rename(dest, &aside).await {
+        Ok(()) => {}
+        Err(e @ BlinkError::Disconnected(_)) => return Err(maybe_aside(e)),
+        Err(_) => return Err(refused),
+    }
+    let Err(failed) = rename(part, dest).await else {
+        match tokio::time::timeout(idle_timeout(), raw.remove(&aside)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
                 tracing::warn!(path = %aside, error = %e, "could not remove the replaced file");
             }
-            Ok(())
-        }
-        Err(e) => {
-            let failed = map_sftp("rename", dest, e);
-            match raw.rename(&aside, dest).await {
-                Ok(_) => Err(failed),
-                Err(_) => Err(BlinkError::transport(format!(
-                    "{failed}; the file it was replacing is now at {aside}"
-                ))),
+            Err(_) => {
+                tracing::warn!(path = %aside, "no reply to removing the replaced file");
             }
         }
+        return Ok(());
+    };
+    // Tried after a stall too: requests are carried out in order, so if the
+    // rename did land after all, this is refused and the new file stays.
+    match rename(&aside, dest).await {
+        Ok(()) => Err(failed),
+        Err(BlinkError::Disconnected(_)) => Err(maybe_aside(failed)),
+        Err(_) if matches!(failed, BlinkError::Disconnected(_)) => Err(maybe_aside(failed)),
+        Err(_) => Err(BlinkError::transport(format!(
+            "{failed}; the file it was replacing is now at {aside}"
+        ))),
     }
 }
 
@@ -1507,7 +1540,9 @@ async fn pipelined_upload(
     while !eof || !inflight.is_empty() {
         while !eof && inflight.len() < concurrency {
             let mut buf = vec![0u8; chunk];
-            let n = read_local_full(local, &mut buf).await?;
+            let n = read_local_full(local, &mut buf)
+                .await
+                .map_err(|e| BlinkError::transport(format!("read the file to send: {e}")))?;
             if n == 0 {
                 eof = true;
                 break;
@@ -1662,9 +1697,13 @@ impl Transport for SftpTransport {
             let offset = super::resume_offset(local_path, remote_path, stamp, &origin).await?;
 
             if let Some(parent) = local_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| BlinkError::local_io("create folder", parent, &e))?;
             }
-            let mut local = super::open_part(&lease, &part, offset).await?;
+            let mut local = super::open_part(&lease, &part, offset)
+                .await
+                .map_err(|e| BlinkError::local_io("open", &part, &e))?;
             // Record what these bytes are before writing any, so an
             // interrupt at any point leaves an identifiable partial rather
             // than an anonymous one that the next attempt has to throw away.
@@ -1693,8 +1732,14 @@ impl Transport for SftpTransport {
         // rename onto the final path. Drop the handle first; renaming an
         // open file is fine on Unix but tokio's tempfile/rename pairing is
         // simpler when the source is closed.
-        local.flush().await?;
-        local.sync_all().await?;
+        local
+            .flush()
+            .await
+            .map_err(|e| BlinkError::local_io("write", &part, &e))?;
+        local
+            .sync_all()
+            .await
+            .map_err(|e| BlinkError::local_io("sync", &part, &e))?;
         let owner = local.owner();
         drop(local);
         super::finish_download(&lease, owner, &part, local_path, done).await?;
@@ -2645,6 +2690,10 @@ mod integration {
     /// as a server that loses data would.
     const DROP_LATER_WRITES_KEY: &str = "\0drop-later-writes";
 
+    /// Fault: an upload's partial is never renamed onto a free name; the
+    /// request goes unanswered. With a file in the way it is refused as usual.
+    const STALL_PART_RENAME_KEY: &str = "\0stall-part-rename";
+
     /// Present while a file handle on `path` is open: set by `open`, cleared
     /// by `close`, so a test can see a handle left open.
     fn open_handle_key(path: &str) -> String {
@@ -2908,6 +2957,11 @@ mod integration {
                 || store.contains_key(&symlink_key(&newpath))
             {
                 return Err(StatusCode::Failure);
+            }
+            if store.contains_key(STALL_PART_RENAME_KEY) && oldpath.ends_with(".blink-part") {
+                drop(store);
+                std::future::pending::<()>().await;
+                unreachable!();
             }
             // A symlink moves as the link, whatever it points at.
             if let Some(link) = store.remove(&symlink_key(&oldpath)) {
@@ -3895,6 +3949,94 @@ mod integration {
             matches!(err, crate::error::BlinkError::Disconnected(_)),
             "{err:?}"
         );
+    }
+
+    /// A pooled connection the server dropped while idle is replaced and the
+    /// job retried, for which the failure must read as a lost connection. One
+    /// that had moved no file yet finds out on opening its transfer channel.
+    #[tokio::test]
+    async fn a_dead_connection_that_moved_no_file_yet_reads_as_disconnected() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let (port, _c) = start_server(store).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+        let mut transport = connect(proxy_port).await;
+        proxy.abort();
+        let _ = proxy.await;
+
+        let home = crate::paths::test_home();
+        let err = with_timeout(
+            transport.download("/f.bin", &home.path().join("f.bin"), None),
+            "the dead connection to be noticed",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::error::BlinkError::Disconnected(_)),
+            "{err:?}"
+        );
+    }
+
+    /// The old file has been moved aside when the server goes quiet: the
+    /// error must say where it is.
+    #[tokio::test]
+    async fn a_stall_while_replacing_a_file_says_where_the_old_one_is() {
+        super::IDLE_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut files = store.lock().await;
+            files.insert("/f.bin".to_string(), b"old".to_vec());
+            files.insert(STALL_PART_RENAME_KEY.to_string(), Vec::new());
+        }
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+        let home = crate::paths::test_home();
+        let src = home.path().join("f.bin");
+        std::fs::write(&src, b"new").unwrap();
+
+        let err = with_timeout(
+            transport.upload(&src, "/f.bin", None),
+            "the stalled rename to be given up on",
+        )
+        .await
+        .unwrap_err();
+
+        let aside = crate::transport::remote_aside_path("/f.bin");
+        assert_eq!(store.lock().await.get(&aside).unwrap(), b"old");
+        assert!(err.to_string().contains(&aside), "{err}");
+    }
+
+    /// "io error: Permission denied" said nothing of which file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_errors_in_a_transfer_name_the_file() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/f.bin".to_string(), b"x".to_vec());
+        let (port, _c) = start_server(store).await;
+        let mut transport = connect(port).await;
+        let home = crate::paths::test_home();
+        let not_a_folder = home.path().join("plain");
+        std::fs::write(&not_a_folder, b"").unwrap();
+
+        let err = transport
+            .download("/f.bin", &not_a_folder.join("sub/f.bin"), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("plain/sub"), "{err}");
+
+        let gone = home.path().join("gone.bin");
+        let err = transport.upload(&gone, "/up.bin", None).await.unwrap_err();
+        assert!(err.to_string().contains("gone.bin"), "{err}");
     }
 
     /// Some mounts (sshfs, NFS with `all_squash`) report the files a user

@@ -80,6 +80,11 @@ impl BlinkError {
     pub fn transport<S: Into<String>>(msg: S) -> Self {
         Self::Transport(sanitize(msg.into()))
     }
+    /// A transfer's local file operation that failed: `op path: why`. Bare,
+    /// as [`BlinkError::Io`], it names no file.
+    pub fn local_io(op: &str, path: &std::path::Path, e: &io::Error) -> Self {
+        Self::transport(format!("{op} {}: {e}", path.display()))
+    }
     pub fn auth<S: Into<String>>(msg: S) -> Self {
         Self::AuthFailed(sanitize(msg.into()))
     }

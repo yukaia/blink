@@ -651,7 +651,9 @@ impl App {
             self.begin_connect(session);
         }
 
-        let ended = self.event_loop(terminal, &mut events).await;
+        let ended = self
+            .event_loop(terminal, &mut events, crate::tui::stop_signal())
+            .await;
 
         // Cleanup, however the loop ended: a terminal error returned
         // straight past it, and marks the checkpoint debounce held back
@@ -668,18 +670,20 @@ impl App {
         ended
     }
 
-    /// Draw, wait for an event, handle it; until quit, or the terminal
-    /// fails. Its errors are returned for [`Self::run_on`] to clean up
+    /// Draw, wait for an event, handle it; until quit, `stop`, or the
+    /// terminal fails. Its errors are returned for [`Self::run_on`] to clean up
     /// after.
     async fn event_loop<B>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
         events: &mut EventStream,
+        stop: impl Future<Output = ()>,
     ) -> Result<()>
     where
         B: ratatui::backend::Backend,
         crate::error::BlinkError: From<B::Error>,
     {
+        tokio::pin!(stop);
         loop {
             if self.needs_terminal_clear {
                 terminal.clear()?;
@@ -688,7 +692,13 @@ impl App {
             terminal.draw(|f| self.draw(f))?;
             self.after_draw(terminal)?;
 
-            match events.next().await? {
+            let event = tokio::select! {
+                biased;
+                // No quit prompt: whoever sent it isn't at the keyboard.
+                () = &mut stop => return Ok(()),
+                event = events.next() => event?,
+            };
+            match event {
                 Event::Key(k) => self.handle_key(k),
                 Event::Mouse(m) => self.handle_mouse(m),
                 Event::Paste(text) => self.handle_paste(text),
@@ -977,6 +987,8 @@ impl App {
                     self.cancel_connect();
                     self.pending_session = None;
                     self.pending_password = None;
+                    // The next connect's passphrase hasn't been tried.
+                    self.passphrase_attempted = false;
                     self.screen = Screen::SessionSelect;
                     self.push_log(LogLevel::Info, "connect cancelled".into());
                 }
@@ -2521,6 +2533,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(on_disk.jobs[0].status(), crate::checkpoint::JobStatus::Done);
+    }
+
+    /// SIGTERM and SIGHUP end the loop as a quit does, with no prompt, so
+    /// its cleanup runs.
+    #[tokio::test]
+    async fn a_stop_signal_ends_the_loop() {
+        let mut a = app();
+        let mut events = EventStream::new(TICK_INTERVAL, a.app_event_rx.take().unwrap());
+        // Writes into memory; the fixed viewport keeps it from asking the
+        // real terminal for its size.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(Vec::new()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        a.event_loop(&mut terminal, &mut events, std::future::ready(()))
+            .await
+            .unwrap();
+        assert!(!a.should_quit);
+    }
+
+    /// Cancelled while connecting, a passphrase left the next key's first
+    /// prompt saying it was wrong.
+    #[test]
+    fn cancelling_a_connect_forgets_that_a_passphrase_was_tried() {
+        let mut a = connecting();
+        a.screen = Screen::Connection;
+        a.passphrase_attempted = true;
+        a.handle_key(press(KeyCode::Esc));
+        assert_eq!(a.screen, Screen::SessionSelect);
+        assert!(!a.passphrase_attempted);
+    }
+
+    #[tokio::test]
+    async fn a_download_of_unknown_size_reports_what_it_received() {
+        let (mut a, _cleanup) = checkpoint_app("unknown-size");
+        a.dispatch_plan(vec![download(0), download(1)], CheckpointKind::Download);
+        let id = batch_ids(&a)[0];
+        a.transfer_manager
+            .as_ref()
+            .unwrap()
+            .update_progress(id, 2048, 0, 1);
+        finish(&mut a, id, None);
+        assert!(last_log(&a).contains("(2 KiB)"), "{}", last_log(&a));
     }
 
     // -- answering the resume-checkpoint offer ------------------------------
