@@ -81,6 +81,20 @@ impl App {
         }
     }
 
+    /// Delete the file of a session just saved under a new name. Shared by
+    /// the edit form and Ctrl+S.
+    ///
+    /// A failure only warns: the session is saved under its new name, and
+    /// the old file staying behind doesn't undo that.
+    pub(super) fn remove_renamed_session(&mut self, old_name: &str) {
+        if let Err(e) = Session::delete(old_name) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("renamed session saved, but failed to remove old file: {e}"),
+            );
+        }
+    }
+
     pub(super) fn open_edit_session(&mut self) {
         let Some(s) = self.sessions.get(self.session_cursor).cloned() else {
             return;
@@ -206,16 +220,8 @@ impl App {
             Ok(()) => {
                 // If the rename succeeded, drop the old `.ini` file. We do
                 // this AFTER save so a save failure doesn't lose the original.
-                if name != form.original_name
-                    && let Err(e) = Session::delete(&form.original_name)
-                {
-                    // Soft-failure: the new session is saved, but the old
-                    // file stayed behind. Surface as a warn rather than
-                    // failing the whole edit.
-                    self.push_log(
-                        LogLevel::Warn,
-                        format!("renamed session saved, but failed to remove old file: {e}"),
-                    );
+                if name != form.original_name {
+                    self.remove_renamed_session(&form.original_name);
                 }
                 // Its checkpoints follow it: they are keyed by name, and left
                 // under the old one they were never offered again. Keyed by

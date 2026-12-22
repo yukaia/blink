@@ -199,7 +199,8 @@ Release notes live in [CHANGELOG.md](CHANGELOG.md).
   you say so — which keeps throwaway connects cheap, but is easy to mistake
   for a failed save. Once the connection comes up blink offers to persist it;
   decline and `Ctrl-S` still saves at any point during the session (and
-  snapshots your current remote/local directories while it's at it).
+  snapshots your current remote/local directories while it's at it). On a
+  saved session, giving it another name there renames it.
 
 ### Theming
 

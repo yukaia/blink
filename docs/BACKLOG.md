@@ -84,20 +84,9 @@ runs:
 ## Findings from the code audit of 2026-12-21
 
 Every `.rs` file was read on its own. Nothing critical turned up. Line
-numbers are as of `eb034bd`. Rechecked on 2026-12-22, and the clear-cut
-bugs fixed then; the one left needs a decision. The later sections were mostly, not wholly, rechecked, and no
+numbers are as of `eb034bd`. Rechecked on 2026-12-22, and the bugs fixed
+then. The sections below were mostly, not wholly, rechecked, and no
 performance item has been measured.
-
-### Bugs
-
-- **Ctrl+S under a new name moves the checkpoints but keeps the old
-  file** (`handle_save_session`, `tui/app/handlers.rs`). It's a "save
-  as" (no delete of the old session), yet `move_checkpoints(old, new)`
-  takes the old session's unfinished batches. Fine for an ad-hoc
-  session, whose old name has no file. The move is deliberate, so that `r`
-  still finds the running batch; what to do for a saved session is a
-  decision to make, not a plain fix. The edit-form rename is consistent:
-  it deletes the old file and moves the checkpoints.
 
 ### Hardening, no live bug
 

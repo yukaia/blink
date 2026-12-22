@@ -1382,6 +1382,20 @@ pub mod save_session {
                 }),
             ]),
         ];
+        // Said before it happens: Enter deletes the session's old file.
+        let new_name = app.save_session_input.trim();
+        if let Some(s) = &app.current_session
+            && app.current_session_saved
+            && !new_name.is_empty()
+            && s.name != new_name
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("renames: ", dim),
+                Span::raw(super::shown(&s.name)),
+            ]));
+        }
         if let Some(err) = &app.save_session_error {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
@@ -2963,6 +2977,24 @@ mod render_tests {
     }
 
     // --- remote file operations ---
+
+    #[test]
+    fn save_session_says_when_it_will_rename() {
+        let mut a = on(Screen::SaveSession);
+        let session = crate::session::Session::from_url("sftp://me@h.example").unwrap();
+        let old = session.name.clone();
+        a.current_session = Some(session);
+        a.current_session_saved = true;
+        a.save_session_input = old.clone();
+        assert!(!screen(&a).contains("renames: "), "its own name");
+
+        a.save_session_input = "other".into();
+        let text = screen(&a);
+        assert!(text.contains(&format!("renames: {old}")), "{text}");
+
+        a.current_session_saved = false;
+        assert!(!screen(&a).contains("renames: "), "no file to rename");
+    }
 
     #[test]
     fn save_session_shows_target_name_and_both_dirs() {

@@ -767,6 +767,10 @@ impl App {
                 // Snapshot the current navigation state into the saved session
                 // so reopening picks up where we left off.
                 let old_name = current.name.clone();
+                // A saved session given another name is renamed, as in the
+                // edit form. It used to stay behind under the old one, its
+                // unfinished batches gone to the new.
+                let renamed = self.current_session_saved && old_name != name;
                 let mut to_save = current;
                 to_save.name = name.clone();
                 to_save.remote_dir = if self.remote.path.is_empty() {
@@ -788,6 +792,9 @@ impl App {
                         let origin = crate::transport::origin_of(&to_save);
                         self.current_session = Some(to_save);
                         self.current_session_saved = true;
+                        if renamed {
+                            self.remove_renamed_session(&old_name);
+                        }
                         // Checkpoints are keyed by session name; left under
                         // the old one, `r` could no longer find them.
                         if old_name != name {
@@ -798,7 +805,14 @@ impl App {
                         self.reload_sessions();
                         self.save_session_error = None;
                         self.screen = Screen::Main;
-                        self.push_log(LogLevel::Success, format!("session saved: {name}"));
+                        self.push_log(
+                            LogLevel::Success,
+                            if renamed {
+                                format!("session renamed: {old_name} → {name}")
+                            } else {
+                                format!("session saved: {name}")
+                            },
+                        );
                     }
                     Err(e) => {
                         self.save_session_error = Some(e.to_string());
@@ -1870,6 +1884,72 @@ mod tests {
         );
         assert_eq!(a.current_session.as_ref().unwrap().name, "work");
         assert_eq!(a.sessions.len(), 1, "the selector list is reloaded");
+    }
+
+    /// A saved session given a new name is renamed: no copy stays under the
+    /// old one, and its unfinished batch comes along.
+    #[test]
+    fn saving_a_saved_session_under_a_new_name_renames_it() {
+        let _home = crate::paths::test_home();
+        let old = named("sftp://me@h.example", "old");
+        old.save().unwrap();
+        let origin = crate::transport::origin_of(&old);
+        crate::checkpoint::Checkpoint::new(
+            "old",
+            &origin,
+            CheckpointKind::Download,
+            vec![crate::checkpoint::CheckpointJob::Download {
+                remote_path: "/r/a".into(),
+                local_path: "/l/a".into(),
+                status: crate::checkpoint::JobStatus::Pending,
+            }],
+        )
+        .flush()
+        .unwrap();
+        let mut a = saving("new");
+        a.current_session = Some(old);
+        a.current_session_saved = true;
+
+        press(&mut a, KeyCode::Enter);
+
+        let saved = Session::list_all().unwrap();
+        let names: Vec<&str> = saved.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["new"]);
+        assert_eq!(a.sessions.len(), 1);
+        assert!(logged(&a, "session renamed: old → new"));
+        assert!(crate::checkpoint::offers_for("old", &origin).is_empty());
+        assert_eq!(crate::checkpoint::offers_for("new", &origin).len(), 1);
+    }
+
+    /// An ad-hoc connection has no file: a saved session that happens to
+    /// have its name isn't this one's to delete.
+    #[test]
+    fn saving_an_ad_hoc_session_deletes_nothing() {
+        let _home = crate::paths::test_home();
+        named("sftp://me@h.example", "h.example").save().unwrap();
+        let mut a = saving("new");
+        assert_eq!(a.current_session.as_ref().unwrap().name, "h.example");
+
+        press(&mut a, KeyCode::Enter);
+
+        assert!(logged(&a, "session saved: new"));
+        assert_eq!(Session::list_all().unwrap().len(), 2);
+    }
+
+    /// A name that can't be saved leaves the old session where it was.
+    #[test]
+    fn a_rename_that_cannot_be_saved_keeps_the_old_session() {
+        let _home = crate::paths::test_home();
+        let old = named("sftp://me@h.example", "old");
+        old.save().unwrap();
+        let mut a = saving("bad\nname");
+        a.current_session = Some(old);
+        a.current_session_saved = true;
+
+        press(&mut a, KeyCode::Enter);
+
+        assert!(a.save_session_error.is_some());
+        assert_eq!(Session::list_all().unwrap()[0].name, "old");
     }
 
     #[test]
