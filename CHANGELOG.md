@@ -46,6 +46,9 @@ the git history for those.
 
 ### Changed
 
+- **`Ctrl-S` under a new name renames a saved session**, as the edit form
+  does. The old session used to stay in the list, its unfinished
+  transfers moved to the new one. The prompt says when it will rename.
 - **Queued transfers are listed in the Transfers pane**, dimmed and
   marked "queued", below the running ones, and `c` / `C` act on them.
   Only running jobs could be picked before, so with nothing running a
@@ -295,6 +298,21 @@ the git history for those.
 
 ### Fixed
 
+- **A checkpoint that can't follow a rename no longer spoils another.**
+  When the new name already had an unfinished batch for the same server
+  and the move failed, finished files were marked done in that other
+  batch, and resuming it skipped them.
+- **`..` is always the local pane's first row.** Folders such as `#tmp` or
+  `-build` sorted above it.
+- **A session with no host is refused** on load and save, and logged as
+  unreadable. It was listed, and failed at connect.
+- **A sessions folder that can't be read is reported at startup.** The
+  list just said there were no saved sessions.
+- **An SFTP preview that fails partway names the file**, and one whose
+  connection dropped says so.
+- **A legacy PEM key encrypted with anything but AES-128 says what to do.**
+  The SSH library can't read one, and the error was about ASN.1 tags; it
+  now gives the `ssh-keygen -p` command that converts the key.
 - **An FTP upload no longer deletes the file it replaces on a guess.**
   When the server wouldn't rename over the destination and its listing
   couldn't say what was there (a write-only upload folder, an unreadable

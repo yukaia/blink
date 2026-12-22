@@ -283,7 +283,7 @@ pub struct App {
     /// Whether `current_session` is on disk under its name — loaded from
     /// there, or saved since. Saving under a name another session already
     /// has is refused; saving under this session's own name updates it.
-    current_session_saved: bool,
+    pub(crate) current_session_saved: bool,
     pub transport: Option<SharedTransport>,
     /// The folders this connection's uploads have probed, shared with its
     /// dispatcher: replaced at each connect, so a folder is probed afresh
