@@ -419,6 +419,7 @@ fn kbd_answers(
 ) -> Result<Vec<String>> {
     match prompts {
         [] => Ok(Vec::new()),
+        // A copy blink can't wipe: russh takes the answers by value.
         [only] if !only.echo && !answered => Ok(vec![password.to_string()]),
         [only] if !only.echo => Err(BlinkError::auth(
             "keyboard-interactive rejected by server: it asked for the password again",
@@ -565,6 +566,9 @@ where
 pub struct SftpTransport {
     handle: Handle<KnownHostsHandler>,
     sftp: SftpSession,
+    /// Bytes `sftp` has received from the server, counted to bound a
+    /// listing. See [`CountedStream`].
+    received: Arc<std::sync::atomic::AtomicU64>,
     /// Lazily-opened second SFTP channel used solely for pipelined byte
     /// transfers; all control ops stay on `sftp`. Opened on the first
     /// download/upload and reused for the connection's lifetime.
@@ -721,6 +725,85 @@ fn idle_timeout() -> std::time::Duration {
     IDLE_TIMEOUT.get()
 }
 
+/// The most a server may send in answer to one directory listing.
+///
+/// A listing is read until the server says it has ended, and nothing made
+/// it say so: one that kept sending names grew the listing until memory
+/// ran out, each reply well inside its deadline. Room for
+/// [`MAX_QUEUED_JOBS`] entries, the most a walk takes from a tree, each
+/// with the longest name a filesystem allows: an entry is its name, the
+/// `ls -l` line that repeats it, and some 100 bytes of attributes and
+/// columns around them. Real names are a tenth of that, so in practice
+/// this is a folder of several hundred thousand entries.
+const MAX_LISTING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// [`MAX_LISTING_BYTES`], except where a test has lowered it for its own
+/// thread, as [`idle_timeout`] is.
+#[cfg(not(test))]
+fn listing_cap() -> u64 {
+    MAX_LISTING_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    static LISTING_CAP: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_LISTING_BYTES) };
+}
+
+#[cfg(test)]
+fn listing_cap() -> u64 {
+    LISTING_CAP.get()
+}
+
+/// A stream that counts the bytes read from it into `received`.
+///
+/// russh-sftp's `read_dir` collects a whole listing before returning any
+/// of it, and its session can't be asked how much has arrived. Counting
+/// under the session is what lets [`SftpTransport::read_dir_capped`] stop
+/// a listing part way.
+struct CountedStream<S> {
+    inner: S,
+    received: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = (buf.filled().len() - before) as u64;
+        self.received
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        read
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// russh-sftp's per-request limit for the transfer session, in seconds.
 ///
 /// A request waits behind at most [`TRANSFER_CONCURRENCY`] others, and each
@@ -759,7 +842,10 @@ async fn within_idle<T>(
 fn load_key(path: &Path, passphrase: Option<&str>) -> Result<russh::keys::PrivateKey> {
     let load_error =
         |e: &dyn std::fmt::Display| BlinkError::auth(format!("load key {}: {e}", path.display()));
-    let text = std::fs::read_to_string(path).map_err(|e| load_error(&e))?;
+    // The file is the key itself when it has no passphrase, so the copy
+    // read here is wiped when done with. What russh decodes from it is
+    // russh's to look after.
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| load_error(&e))?);
     russh::keys::decode_secret_key(&text, passphrase).or_else(|e| {
         if key_needs_passphrase(&e, &text, passphrase.is_some()) {
             return Err(BlinkError::KeyNeedsPassphrase);
@@ -990,9 +1076,13 @@ impl SftpTransport {
         // ---- Open SFTP subsystem ----
         let scp = session.protocol == Protocol::Scp;
         let channel = open_sftp_channel(&handle, "session", scp).await?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| BlinkError::transport(format!("init sftp: {e}")))?;
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sftp = SftpSession::new(CountedStream {
+            inner: channel.into_stream(),
+            received: Arc::clone(&received),
+        })
+        .await
+        .map_err(|e| BlinkError::transport(format!("init sftp: {e}")))?;
         // The library's 10 s default gave folder operations (listing, stat,
         // rename, delete, preview) a sixth of what transfers and FTP get, so
         // a slow server read as a dropped connection. Set once the session
@@ -1002,6 +1092,7 @@ impl SftpTransport {
         Ok(Self {
             handle,
             sftp,
+            received,
             transfer: None,
             origin: super::origin_of(session),
             scp,
@@ -1063,6 +1154,35 @@ impl SftpTransport {
         Ok(self.transfer.as_ref().unwrap())
     }
 
+    /// List `path`, giving up once the server has sent [`listing_cap`]
+    /// bytes in answer.
+    ///
+    /// russh-sftp sends one `READDIR` at a time and is woken by each reply,
+    /// so the count is looked at once a reply, and a listing is stopped
+    /// within one reply (256 KiB at most) of the cap. Stopped, it leaves
+    /// its directory handle open on the server until the connection
+    /// closes: the handle is russh-sftp's, and can't be closed from here.
+    async fn read_dir_capped(&self, path: &str) -> Result<russh_sftp::client::fs::ReadDir> {
+        use std::sync::atomic::Ordering;
+        let cap = listing_cap();
+        let start = self.received.load(Ordering::Relaxed);
+        let mut listing = std::pin::pin!(self.sftp.read_dir(path));
+        std::future::poll_fn(|cx| {
+            if self.received.load(Ordering::Relaxed) - start > cap {
+                return std::task::Poll::Ready(Err(BlinkError::transport(format!(
+                    "readdir {path}: the listing is too large — the server sent more \
+                     than {} MiB of entries",
+                    cap / (1024 * 1024),
+                ))));
+            }
+            listing
+                .as_mut()
+                .poll(cx)
+                .map_err(|e| map_sftp("readdir", path, e))
+        })
+        .await
+    }
+
     /// `delete_dir` with the pending-work ceiling spelled out, so the guard
     /// can be exercised without standing up a tree of `MAX_QUEUED_JOBS`
     /// entries.
@@ -1115,11 +1235,7 @@ impl SftpTransport {
                             "{path} is no longer a directory — not deleted",
                         )));
                     }
-                    let entries = self
-                        .sftp
-                        .read_dir(&path)
-                        .await
-                        .map_err(|e| map_sftp("readdir", &path, e))?;
+                    let entries = self.read_dir_capped(&path).await?;
 
                     stack.push(Op::Remove(path.clone()));
 
@@ -1386,9 +1502,11 @@ async fn read_local_full<R: tokio::io::AsyncRead + Unpin>(
 /// only once that lands; if it doesn't, the old file is moved back. That
 /// fallback has a non-atomic window, but it only ever exposes "old file
 /// present" or "old file aside, complete new file at `part`" — never a
-/// truncated file under the final name, and never neither file.
+/// truncated file under the final name, and never neither file. Once the
+/// old file starts to move, the rest runs whether or not the caller is
+/// still there to wait for it (see [`replace_via_aside`]).
 async fn finalize_remote_rename(
-    raw: &RawSftpSession,
+    raw: &Arc<RawSftpSession>,
     posix_rename: bool,
     part: &str,
     dest: &str,
@@ -1414,19 +1532,7 @@ async fn finalize_remote_rename(
         return within_idle("posix-rename", dest, replaced).await;
     }
 
-    // Each step has the deadline to itself. Under one for them all, a stall
-    // part way dropped the rest with the old file moved aside, and the error
-    // couldn't say so.
-    let rename = async |from: &str, to: &str| {
-        within_idle("rename", dest, async {
-            raw.rename(from, to)
-                .await
-                .map(|_| ())
-                .map_err(|e| map_sftp("rename", dest, e))
-        })
-        .await
-    };
-    let Err(refused) = rename(part, dest).await else {
+    let Err(refused) = rename_step(raw, dest, part, dest).await else {
         return Ok(());
     };
     // A dead connection won't recover by retrying.
@@ -1440,17 +1546,95 @@ async fn finalize_remote_rename(
     let in_the_way = tokio::time::timeout(idle_timeout(), raw.lstat(dest))
         .await
         .is_ok_and(|r| r.is_ok_and(|a| entry_kind(&a.attrs) != EntryKind::Directory));
-    let aside = super::remote_aside_path(dest);
     if !in_the_way {
         return Err(refused);
     }
+    // In a task of its own, so that it runs to its end whatever becomes of
+    // this one. Cancelling a transfer aborts its task; awaited here, an
+    // abort between two steps dropped the rest with the old file moved
+    // aside and nothing under its name, and nothing to say so. The task
+    // holds the session, which keeps the connection up until it's done.
+    let replace = tokio::spawn(replace_via_aside(
+        Arc::clone(raw),
+        part.to_string(),
+        dest.to_string(),
+        refused,
+    ));
+    match replace.await {
+        Ok(replaced) => replaced,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => Err(BlinkError::transport(format!("rename {dest}: {e}"))),
+        },
+    }
+}
+
+/// One rename of [`finalize_remote_rename`]'s fallback, reported against
+/// `dest` whichever names it moves between.
+///
+/// Each step has the deadline to itself. Under one for them all, a stall
+/// part way dropped the rest with the old file moved aside, and the error
+/// couldn't say so.
+async fn rename_step(raw: &RawSftpSession, dest: &str, from: &str, to: &str) -> Result<()> {
+    within_idle("rename", dest, async {
+        raw.rename(from, to)
+            .await
+            .map(|_| ())
+            .map_err(|e| map_sftp("rename", dest, e))
+    })
+    .await
+}
+
+/// Put `part` in the place of the file at `dest`, on a server whose rename
+/// `refused` to: move the file aside, rename, and remove the old file, or
+/// move it back if the rename fails again. See [`finalize_remote_rename`],
+/// which runs this where a cancel can't stop it half way.
+async fn replace_via_aside(
+    raw: Arc<RawSftpSession>,
+    part: String,
+    dest: String,
+    refused: BlinkError,
+) -> Result<()> {
+    let (part, dest) = (part.as_str(), dest.as_str());
+    let rename = async |from: &str, to: &str| rename_step(&raw, dest, from, to).await;
+    let aside = super::remote_aside_path(dest);
     // A step that got no answer may still have been carried out.
     let maybe_aside = |e: BlinkError| {
         BlinkError::transport(format!(
             "{e}; the file it was replacing may now be at {aside}"
         ))
     };
-    match rename(dest, &aside).await {
+    let mut moved = rename(dest, &aside).await;
+    // The aside name is the same every time, so a file left under it (by a
+    // stall, or a remove that failed) refused this move on every later
+    // attempt, and the file could never be replaced again. `dest` is
+    // there, so what's aside is an older copy of a file being replaced
+    // anyway: clear it and move again.
+    if matches!(&moved, Err(e) if !matches!(e, BlinkError::Disconnected(_)))
+        && tokio::time::timeout(idle_timeout(), raw.lstat(&aside))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    {
+        let cleared = within_idle("remove", &aside, async {
+            raw.remove(&aside)
+                .await
+                .map(|_| ())
+                .map_err(|e| map_sftp("remove", &aside, e))
+        })
+        .await;
+        match cleared {
+            Ok(()) => moved = rename(dest, &aside).await,
+            Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+            // The name is one the user has never seen: say it.
+            Err(e) => {
+                return Err(BlinkError::transport(format!(
+                    "{refused}; {aside}, left by an earlier upload, is in the way \
+                     and can't be removed ({e})"
+                )));
+            }
+        }
+    }
+    match moved {
         Ok(()) => {}
         Err(e @ BlinkError::Disconnected(_)) => return Err(maybe_aside(e)),
         Err(_) => return Err(refused),
@@ -1563,6 +1747,22 @@ async fn check_stored(
     }
 }
 
+/// The permission bits an upload onto `path` has to keep: those of the
+/// regular file there now, if there is one.
+///
+/// By lstat, since the rename replaces what has the name: over a symlink
+/// the upload becomes a new file, not the link's target. Only the `rwx`
+/// bits: a write clears setuid and setgid, so writing the file in place,
+/// as OpenSSH's `put` does, would not have kept them either.
+async fn mode_to_keep(raw: &RawSftpSession, path: &str) -> Option<u32> {
+    let attrs = tokio::time::timeout(idle_timeout(), raw.lstat(path))
+        .await
+        .ok()?
+        .ok()?
+        .attrs;
+    (entry_kind(&attrs) == EntryKind::File).then_some(attrs.permissions? & 0o777)
+}
+
 #[async_trait]
 impl Transport for SftpTransport {
     fn protocol(&self) -> Protocol {
@@ -1570,11 +1770,7 @@ impl Transport for SftpTransport {
     }
 
     async fn list(&mut self, remote_path: &str) -> Result<super::Listing> {
-        let entries = self
-            .sftp
-            .read_dir(remote_path)
-            .await
-            .map_err(|e| map_sftp("readdir", remote_path, e))?;
+        let entries = self.read_dir_capped(remote_path).await?;
 
         let mut out = Vec::new();
         for e in entries {
@@ -1729,6 +1925,13 @@ impl Transport for SftpTransport {
         // under the destination name.
         let part = super::remote_part_path(remote_path);
 
+        // The partial is a new file, which the server gives its default
+        // mode, and it takes the destination's place: without this a file
+        // kept private came back readable by everyone, and a script lost
+        // its exec bit. A destination that isn't there yet has no mode to
+        // keep, and gets the server's, as from OpenSSH's `put`.
+        let keep_mode = mode_to_keep(&raw, remote_path).await;
+
         // The partial's name is predictable, and a server's open follows
         // symlinks, so in a folder other users can write to someone could
         // plant one there aimed at any file this account can write. So clear
@@ -1753,6 +1956,31 @@ impl Transport for SftpTransport {
         .await?
         .handle;
 
+        // Before any data, so the bytes of a private file are never under a
+        // wider mode than the file they replace. Set on the handle rather
+        // than asked for in the open, where the server's umask would trim
+        // it. A server that won't still gets the upload it was asked for.
+        if let Some(mode) = keep_mode {
+            let attrs = FileAttributes {
+                permissions: Some(mode),
+                ..FileAttributes::empty()
+            };
+            let set = within_idle("chmod", &part, async {
+                raw.fsetstat(&remote_handle, attrs)
+                    .await
+                    .map_err(|e| map_sftp("chmod", &part, e))
+            })
+            .await;
+            if let Err(e) = set {
+                tracing::warn!(
+                    path = %remote_path,
+                    mode = %format_args!("{mode:o}"),
+                    error = %e,
+                    "could not keep the replaced file's permissions",
+                );
+            }
+        }
+
         let sent = pipelined_upload(
             &raw,
             &remote_handle,
@@ -1764,17 +1992,37 @@ impl Transport for SftpTransport {
             &progress,
         )
         .await;
-        let result = match sent {
+        let mut result = match sent {
             Ok(sent) => check_stored(&raw, &remote_handle, remote_path, sent).await,
             Err(e) => Err(e),
         };
 
         // Durably flush before closing, but only when the server advertised
         // fsync support — otherwise the extended request is just rejected.
+        //
+        // What the fsync and the close answer is part of the upload: storage
+        // that is full, over quota or failing may say so only here, having
+        // acknowledged every write. Their answers used to be dropped, and
+        // the file was then renamed over the good one it replaces. No answer
+        // is no word that the file is stored, so that fails it too.
         if result.is_ok() && do_fsync {
-            let _ = tokio::time::timeout(idle_timeout(), raw.fsync(&remote_handle)).await;
+            result = within_idle("fsync", remote_path, async {
+                raw.fsync(&remote_handle)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| map_sftp("fsync", remote_path, e))
+            })
+            .await;
         }
-        let _ = tokio::time::timeout(idle_timeout(), raw.close(&remote_handle)).await;
+        let closed = within_idle("close", remote_path, async {
+            raw.close(&remote_handle)
+                .await
+                .map(|_| ())
+                .map_err(|e| map_sftp("close", remote_path, e))
+        })
+        .await;
+        // After an earlier failure the close has nothing to add.
+        let result = result.and(closed);
 
         match result {
             Ok(()) => finalize_remote_rename(&raw, posix_rename, &part, remote_path).await,
@@ -2654,6 +2902,65 @@ mod integration {
     /// request goes unanswered. With a file in the way it is refused as usual.
     const STALL_PART_RENAME_KEY: &str = "\0stall-part-rename";
 
+    /// The permission bits of `path`, as octal text, once something has set
+    /// them. A file without the key has the server's default,
+    /// [`MODE_FILE`]. The key follows the file through a rename.
+    fn mode_key(path: &str) -> String {
+        format!("\0mode:{path}")
+    }
+
+    /// The permission bits of the file at `path`.
+    fn mode_of(files: &HashMap<String, Vec<u8>>, path: &str) -> u32 {
+        files
+            .get(&mode_key(path))
+            .map(|m| u32::from_str_radix(&String::from_utf8_lossy(m), 8).unwrap())
+            .unwrap_or(MODE_FILE & 0o777)
+    }
+
+    /// Each write and each change of permissions the server carried out,
+    /// one per line and in order, so a test can see which came first. Kept
+    /// only by a store that has the key to start with.
+    const OPS_LOG_KEY: &str = "\0ops-log";
+
+    fn log_op(files: &mut HashMap<String, Vec<u8>>, line: String) {
+        if let Some(log) = files.get_mut(OPS_LOG_KEY) {
+            log.extend_from_slice(line.as_bytes());
+            log.push(b'\n');
+        }
+    }
+
+    /// Fault: changing a file's permissions is refused, as a server
+    /// configured without `chmod` does.
+    const REFUSE_SETSTAT_KEY: &str = "\0refuse-setstat";
+
+    /// The server offers `fsync@openssh.com`, which it otherwise doesn't.
+    const FSYNC_KEY: &str = "\0fsync";
+
+    /// Fault: `fsync` reports a failure, as storage that finds it is full
+    /// only when the data is flushed does. Implies [`FSYNC_KEY`].
+    const FAIL_FSYNC_KEY: &str = "\0fail-fsync";
+
+    /// Fault: closing an upload's partial reports a failure, as a
+    /// filesystem that writes behind (NFS, a quota) does.
+    const FAIL_PART_CLOSE_KEY: &str = "\0fail-part-close";
+
+    /// Fault: closing an upload's partial goes unanswered.
+    const STALL_PART_CLOSE_KEY: &str = "\0stall-part-close";
+
+    /// Fault: `path` can't be removed.
+    fn undeletable_key(path: &str) -> String {
+        format!("\0undeletable:{path}")
+    }
+
+    /// Fault: a file is moved aside at once, but the reply waits this many
+    /// milliseconds (decimal text), leaving a test time to act in between
+    /// the steps of a replacement.
+    const SLOW_ASIDE_REPLY_KEY: &str = "\0slow-aside-reply-ms";
+
+    /// Fault: a listing never ends: every `readdir` is answered with
+    /// another batch of names.
+    const ENDLESS_LISTING_KEY: &str = "\0endless-listing";
+
     /// Present while a file handle on `path` is open: set by `open`, cleared
     /// by `close`, so a test can see a handle left open.
     fn open_handle_key(path: &str) -> String {
@@ -2681,7 +2988,61 @@ mod integration {
             _version: u32,
             _extensions: HashMap<String, String>,
         ) -> Result<Version, Self::Error> {
-            Ok(Version::new())
+            let mut version = Version::new();
+            let store = self.store.lock().await;
+            if store.contains_key(FSYNC_KEY) || store.contains_key(FAIL_FSYNC_KEY) {
+                version
+                    .extensions
+                    .insert("fsync@openssh.com".to_string(), "1".to_string());
+            }
+            Ok(version)
+        }
+
+        /// Only `fsync@openssh.com`, and only when it was advertised.
+        async fn extended(
+            &mut self,
+            id: u32,
+            request: String,
+            _data: Vec<u8>,
+        ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+            let store = self.store.lock().await;
+            if request != "fsync@openssh.com" {
+                return Err(StatusCode::OpUnsupported);
+            }
+            if store.contains_key(FAIL_FSYNC_KEY) {
+                return Err(StatusCode::Failure);
+            }
+            Ok(ok_status(id).into())
+        }
+
+        async fn setstat(
+            &mut self,
+            id: u32,
+            path: String,
+            attrs: FileAttributes,
+        ) -> Result<Status, Self::Error> {
+            self.fsetstat(id, path.into(), attrs).await
+        }
+
+        async fn fsetstat(
+            &mut self,
+            id: u32,
+            handle: SftpHandle,
+            attrs: FileAttributes,
+        ) -> Result<Status, Self::Error> {
+            let path = store_key(&handle);
+            let mut store = self.store.lock().await;
+            if store.contains_key(REFUSE_SETSTAT_KEY) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if !store.contains_key(&path) {
+                return Err(StatusCode::NoSuchFile);
+            }
+            if let Some(mode) = attrs.permissions {
+                store.insert(mode_key(&path), format!("{mode:o}").into_bytes());
+                log_op(&mut store, format!("chmod {mode:o} {path}"));
+            }
+            Ok(ok_status(id))
         }
 
         async fn open(
@@ -2720,7 +3081,18 @@ mod integration {
 
         async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
             let handle = store_key(&handle);
-            self.store.lock().await.remove(&open_handle_key(&handle));
+            let mut store = self.store.lock().await;
+            store.remove(&open_handle_key(&handle));
+            if handle.ends_with(".blink-part") {
+                if store.contains_key(FAIL_PART_CLOSE_KEY) {
+                    return Err(StatusCode::Failure);
+                }
+                if store.contains_key(STALL_PART_CLOSE_KEY) {
+                    drop(store);
+                    std::future::pending::<()>().await;
+                    unreachable!();
+                }
+            }
             Ok(ok_status(id))
         }
 
@@ -2761,6 +3133,7 @@ mod integration {
             if offset > 0 && store.contains_key(DROP_LATER_WRITES_KEY) {
                 return Ok(ok_status(id));
             }
+            log_op(&mut store, format!("write {handle}"));
             let content = store.get_mut(&handle).ok_or(StatusCode::NoSuchFile)?;
             let off = offset as usize;
             let end = off + data.len();
@@ -2778,11 +3151,16 @@ mod integration {
             // A directory is stored under a key ending in `/`, but the client
             // asks about it without one.
             let is_dir = store.contains_key(&format!("{handle}/"));
+            let mode = if is_dir {
+                MODE_DIR
+            } else {
+                0o100_000 | mode_of(&store, &handle)
+            };
             Ok(Attrs {
                 id,
                 attrs: FileAttributes {
                     size: Some(size),
-                    permissions: Some(if is_dir { MODE_DIR } else { MODE_FILE }),
+                    permissions: Some(mode),
                     atime: Some(HARNESS_MTIME),
                     mtime: Some(HARNESS_MTIME),
                     ..Default::default()
@@ -2828,6 +3206,21 @@ mod integration {
             handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
             let handle = store_key(&handle);
+            if self.store.lock().await.contains_key(ENDLESS_LISTING_KEY) {
+                let files = (0..READDIR_BATCH)
+                    .map(|n| {
+                        russh_sftp::protocol::File::new(
+                            format!("file-{n}"),
+                            FileAttributes {
+                                size: Some(0),
+                                permissions: Some(MODE_FILE),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect();
+                return Ok(russh_sftp::protocol::Name { id, files });
+            }
             if !self.listings.contains_key(&handle) {
                 let Some(dir) = handle.strip_prefix("dir:") else {
                     return Err(StatusCode::Failure);
@@ -2931,13 +3324,24 @@ mod integration {
             if move_folder(&mut store, &oldpath, &newpath) {
                 return Ok(ok_status(id));
             }
-            match store.remove(&oldpath) {
-                Some(data) => {
-                    store.insert(newpath, data);
-                    Ok(ok_status(id))
-                }
-                None => Err(StatusCode::NoSuchFile),
+            let Some(data) = store.remove(&oldpath) else {
+                return Err(StatusCode::NoSuchFile);
+            };
+            match store.remove(&mode_key(&oldpath)) {
+                Some(mode) => store.insert(mode_key(&newpath), mode),
+                None => store.remove(&mode_key(&newpath)),
+            };
+            let moved_aside = newpath.ends_with(".blink-old");
+            store.insert(newpath, data);
+            let wait = store
+                .get(SLOW_ASIDE_REPLY_KEY)
+                .filter(|_| moved_aside)
+                .map(|v| String::from_utf8_lossy(v).parse::<u64>().unwrap());
+            drop(store);
+            if let Some(ms) = wait {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
+            Ok(ok_status(id))
         }
 
         async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
@@ -2945,6 +3349,10 @@ mod integration {
             if store.contains_key(&link_key(&filename)) && store.contains_key(STICKY_LINKS_KEY) {
                 return Err(StatusCode::PermissionDenied);
             }
+            if store.contains_key(&undeletable_key(&filename)) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            store.remove(&mode_key(&filename));
             if store.remove(&link_key(&filename)).is_some() || store.remove(&filename).is_some() {
                 Ok(ok_status(id))
             } else {
@@ -4939,6 +5347,366 @@ mod integration {
             !files.contains_key(&crate::transport::remote_part_path("/big.bin")),
             "and the partial is cleared"
         );
+    }
+
+    /// Upload `bytes` to `remote` from a file of the test's own.
+    async fn upload_bytes(
+        transport: &mut SftpTransport,
+        remote: &str,
+        bytes: &[u8],
+    ) -> crate::error::Result<()> {
+        let home = crate::paths::test_home();
+        let src = home.path().join("upload-source");
+        std::fs::write(&src, bytes).unwrap();
+        transport.upload(&src, remote, None).await
+    }
+
+    /// A store holding `/f.bin` with the contents `old`, and `faults`.
+    async fn store_with_old_file(faults: &[&str]) -> Store {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut files = store.lock().await;
+            files.insert("/f.bin".to_string(), b"old".to_vec());
+            for fault in faults {
+                files.insert(fault.to_string(), Vec::new());
+            }
+        }
+        store
+    }
+
+    fn ops_log(files: &HashMap<String, Vec<u8>>) -> Vec<String> {
+        let log = files.get(OPS_LOG_KEY).cloned().unwrap_or_default();
+        String::from_utf8(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The upload is a new file renamed over the old one, and a new file
+    /// gets the server's default mode: a private key came back readable by
+    /// everyone, a script without its exec bit. The partial holds the same
+    /// bytes, so it has the mode before it has any of them.
+    #[tokio::test]
+    async fn an_upload_over_a_file_keeps_its_permissions() {
+        let store = store_with_old_file(&[OPS_LOG_KEY]).await;
+        store
+            .lock()
+            .await
+            .insert(mode_key("/f.bin"), b"600".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        assert_eq!(
+            mode_of(&files, "/f.bin"),
+            0o600,
+            "mode {:o}",
+            mode_of(&files, "/f.bin")
+        );
+        let part = crate::transport::remote_part_path("/f.bin");
+        assert_eq!(
+            ops_log(&files),
+            [format!("chmod 600 {part}"), format!("write {part}")],
+            "the mode is set before anything is written"
+        );
+    }
+
+    /// As OpenSSH's `put` does: there is no mode to keep.
+    #[tokio::test]
+    async fn an_upload_to_a_new_name_takes_the_servers_default_permissions() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert(OPS_LOG_KEY.to_string(), Vec::new());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        upload_bytes(&mut transport, "/new.bin", b"new")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/new.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        let part = crate::transport::remote_part_path("/new.bin");
+        assert_eq!(ops_log(&files), [format!("write {part}")]);
+    }
+
+    /// Some servers refuse every chmod. The upload is what was asked for.
+    #[tokio::test]
+    async fn an_upload_still_lands_when_the_server_wont_set_permissions() {
+        let store = store_with_old_file(&[REFUSE_SETSTAT_KEY]).await;
+        store
+            .lock()
+            .await
+            .insert(mode_key("/f.bin"), b"600".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"new"[..]));
+    }
+
+    /// After an upload that failed late: the old file is where it was, and
+    /// the partial is gone.
+    async fn assert_old_file_kept(store: &Store) {
+        let files = store.lock().await;
+        assert_eq!(
+            files.get("/f.bin").map(Vec::as_slice),
+            Some(&b"old"[..]),
+            "the old file is untouched"
+        );
+        assert!(
+            !files.contains_key(&crate::transport::remote_part_path("/f.bin")),
+            "and the partial is cleared"
+        );
+    }
+
+    /// Storage can report a full disk or a quota only when the data is
+    /// flushed. The fsync's answer was thrown away, and the file renamed
+    /// over the good one.
+    #[tokio::test]
+    async fn an_upload_whose_fsync_fails_is_not_put_in_place() {
+        let store = store_with_old_file(&[FAIL_FSYNC_KEY]).await;
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        let err = upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .expect_err("the server could not store the file");
+
+        assert!(err.to_string().contains("fsync"), "{err}");
+        assert_old_file_kept(&store).await;
+    }
+
+    /// The control: an fsync that succeeds changes nothing.
+    #[tokio::test]
+    async fn an_upload_to_a_server_with_fsync_lands() {
+        let store = store_with_old_file(&[FSYNC_KEY]).await;
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"new"[..]));
+    }
+
+    /// As above, for a failure reported when the file is closed, which is
+    /// where a filesystem that writes behind reports one.
+    #[tokio::test]
+    async fn an_upload_whose_close_fails_is_not_put_in_place() {
+        let store = store_with_old_file(&[FAIL_PART_CLOSE_KEY]).await;
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        let err = upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .expect_err("the server could not store the file");
+
+        assert!(err.to_string().contains("close"), "{err}");
+        assert_old_file_kept(&store).await;
+    }
+
+    /// No answer to the close is no word that the file was stored.
+    #[tokio::test]
+    async fn an_upload_whose_close_goes_unanswered_fails() {
+        super::IDLE_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let store = store_with_old_file(&[STALL_PART_CLOSE_KEY]).await;
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        let err = with_timeout(
+            upload_bytes(&mut transport, "/f.bin", b"new"),
+            "the unanswered close to be given up on",
+        )
+        .await
+        .expect_err("the server never said the file was stored");
+
+        assert!(
+            matches!(err, crate::error::BlinkError::Disconnected(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("close"), "{err}");
+        assert_eq!(
+            store.lock().await.get("/f.bin").map(Vec::as_slice),
+            Some(&b"old"[..])
+        );
+    }
+
+    /// The aside name is the same every time. One left behind (by a stall,
+    /// or a remove that failed) refused the move aside, so that file could
+    /// never be replaced again.
+    #[tokio::test]
+    async fn a_leftover_aside_file_doesnt_stop_a_file_being_replaced() {
+        let store = store_with_old_file(&[]).await;
+        let aside = crate::transport::remote_aside_path("/f.bin");
+        store.lock().await.insert(aside.clone(), b"older".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        assert!(!files.contains_key(&aside), "nothing is left aside");
+    }
+
+    /// Where it can't be cleared, the error says which file is in the way:
+    /// the name is one the user has never seen.
+    #[tokio::test]
+    async fn a_leftover_aside_file_that_cant_be_removed_is_named() {
+        let store = store_with_old_file(&[]).await;
+        let aside = crate::transport::remote_aside_path("/f.bin");
+        {
+            let mut files = store.lock().await;
+            files.insert(aside.clone(), b"older".to_vec());
+            files.insert(undeletable_key(&aside), Vec::new());
+        }
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+
+        let err = upload_bytes(&mut transport, "/f.bin", b"new")
+            .await
+            .expect_err("the aside name is taken");
+
+        assert!(err.to_string().contains(&aside), "{err}");
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"old"[..]));
+        assert_eq!(files.get(&aside).map(Vec::as_slice), Some(&b"older"[..]));
+    }
+
+    /// Cancelling a transfer aborts its task, connection and all. Landing
+    /// between the old file moving aside and the new one taking its name,
+    /// that left nothing under the name, and said nothing.
+    #[tokio::test]
+    async fn a_cancel_while_replacing_a_file_still_puts_the_new_one_in_place() {
+        let store = store_with_old_file(&[]).await;
+        store
+            .lock()
+            .await
+            .insert(SLOW_ASIDE_REPLY_KEY.to_string(), b"300".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+        let home = crate::paths::test_home();
+        let src = home.path().join("f.bin");
+        std::fs::write(&src, b"new").unwrap();
+        let aside = crate::transport::remote_aside_path("/f.bin");
+
+        let job = tokio::spawn(async move { transport.upload(&src, "/f.bin", None).await });
+        with_timeout(
+            async {
+                while !store.lock().await.contains_key(&aside) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+            "the old file to be moved aside",
+        )
+        .await;
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+
+        with_timeout(
+            async {
+                loop {
+                    let files = store.lock().await;
+                    if files.get("/f.bin").map(Vec::as_slice) == Some(&b"new"[..])
+                        && !files.contains_key(&aside)
+                    {
+                        break;
+                    }
+                    drop(files);
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+            "the replacement to finish after the cancel",
+        )
+        .await;
+    }
+
+    /// A listing is read until the server says it has ended, and one that
+    /// never says so grew until memory ran out: each reply comes in time,
+    /// so no deadline fires.
+    #[tokio::test]
+    async fn a_listing_that_never_ends_is_refused() {
+        super::LISTING_CAP.set(256 * 1024);
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut files = store.lock().await;
+            files.insert("/big/".to_string(), Vec::new());
+            files.insert(ENDLESS_LISTING_KEY.to_string(), Vec::new());
+        }
+        let (port, _c) = start_server(store).await;
+        let mut transport = connect(port).await;
+
+        let err = with_timeout(transport.list("/big"), "the listing to be given up on")
+            .await
+            .expect_err("a listing past the cap is refused");
+
+        assert!(err.to_string().contains("/big"), "{err}");
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    /// The recursive delete reads listings the same way.
+    #[tokio::test]
+    async fn a_recursive_delete_gives_up_on_a_listing_that_never_ends() {
+        super::LISTING_CAP.set(256 * 1024);
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut files = store.lock().await;
+            files.insert("/big/".to_string(), Vec::new());
+            files.insert(ENDLESS_LISTING_KEY.to_string(), Vec::new());
+        }
+        let (port, _c) = start_server(store).await;
+        let mut transport = connect(port).await;
+
+        let err = with_timeout(
+            transport.delete_dir("/big", true),
+            "the listing to be given up on",
+        )
+        .await
+        .expect_err("a listing past the cap is refused");
+
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    /// The cap is on one listing, not on the connection: a folder is still
+    /// listed after more than the cap has gone by in earlier ones.
+    #[tokio::test]
+    async fn the_listing_cap_is_counted_for_each_listing() {
+        let store = wide_store(300).await;
+        let (port, _c) = start_server(store).await;
+        let mut transport = connect(port).await;
+        let one = {
+            let before = transport
+                .received
+                .load(std::sync::atomic::Ordering::Relaxed);
+            transport.list("/wide").await.unwrap();
+            transport
+                .received
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before
+        };
+        super::LISTING_CAP.set(one + one / 2);
+
+        for _ in 0..3 {
+            let listing = transport.list("/wide").await.unwrap();
+            assert_eq!(listing.entries.len(), 300);
+        }
     }
 
     /// Folder operations had russh-sftp's 10 s limit while transfers had the
