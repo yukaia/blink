@@ -120,10 +120,14 @@ use crate::paths;
 ///
 /// Tuned to be large enough that a hot batch (many jobs transitioning
 /// per second) collapses into a manageable handful of fsyncs, and small
-/// enough that a crash loses at most a quarter-second of state. Any lost
-/// `InProgress`/`Done` marks simply mean the affected jobs get re-run on
-/// resume — correctness is unchanged, only some wasted work in the
-/// crash-then-resume case.
+/// enough that a crash loses little state: about a quarter-second of it,
+/// more when the checkpoint is large enough for [`flush_interval`] to
+/// stretch this. That bound holds only because something asks again once
+/// the interval is over — the TUI's run loop, every turn — and not just
+/// when the next mark arrives: after a run of small files there may be
+/// none for as long as one large file takes. A lost `InProgress`/`Done`
+/// mark means the affected job is re-run on resume, over whatever is at
+/// its destination by then.
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Current serialization format version.
@@ -522,6 +526,11 @@ impl Checkpoint {
     /// A batch of 100k transitions arriving at 10 kHz produces ~25 disk
     /// writes instead of 100k — same correctness (any lost mark just causes
     /// the affected job to be re-run on resume), small fraction of the I/O.
+    ///
+    /// A write that fails waits out the interval like one that worked. This
+    /// is asked every turn of the run loop, and a write that keeps failing
+    /// (a full disk) would otherwise be tried, the whole checkpoint
+    /// serialized each time, as fast as it is asked.
     pub fn flush_if_due(&mut self) -> Result<()> {
         if write_due(
             self.dirty,
@@ -529,15 +538,19 @@ impl Checkpoint {
             Instant::now(),
             flush_interval(self.last_cost),
         ) {
-            self.flush()
+            let written = self.flush();
+            if written.is_err() {
+                self.last_save = Some(Instant::now());
+            }
+            written
         } else {
             Ok(())
         }
     }
 
-    /// Write any marks the debounce held back. For when the checkpoint is
-    /// about to be dropped: a held-back mark is otherwise written only by
-    /// the next mark, and after the last one there is none.
+    /// Write any marks the debounce held back, now. For when the checkpoint
+    /// is about to be dropped, or its batch has ended: nothing more is
+    /// coming to coalesce them with.
     pub fn flush_if_dirty(&mut self) -> Result<()> {
         if self.dirty { self.flush() } else { Ok(()) }
     }
@@ -549,6 +562,15 @@ impl Checkpoint {
     #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Make the last write `by` longer ago, as if that time had passed.
+    ///
+    /// Test-only: for asserting what happens once the debounce interval is
+    /// over without sleeping through it.
+    #[cfg(test)]
+    pub fn age_last_write(&mut self, by: Duration) {
+        self.last_save = self.last_save.map(|t| t.checked_sub(by).unwrap());
     }
 
     /// Mark a job as `in_progress` in memory.
@@ -3322,6 +3344,28 @@ mod tests {
             post != pre || cp.dirty,
             "flush_if_due must either update state or report failure"
         );
+    }
+
+    /// The run loop asks every turn whether a write is due. One that fails
+    /// (a full disk) must wait out the interval like one that worked, or
+    /// the whole checkpoint is serialized and tried again ten times a
+    /// second, on the interface's thread.
+    #[test]
+    fn a_failed_write_waits_out_the_interval_before_the_next_try() {
+        let name = format!("blink-test-flush-fails-{}", std::process::id());
+        let _home = paths::test_home();
+        let mut cp = sample(1);
+        cp.session = name.clone();
+        // A folder where the file goes: the write can't replace it.
+        let path = Checkpoint::path_for(&name, cp.origin_key(), cp.kind).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(cp.flush_if_due().is_err(), "the first write is owed");
+        assert!(cp.flush_if_due().is_ok(), "the next waits its turn");
+        assert!(cp.dirty, "and the marks are still owed");
+
+        cp.age_last_write(Duration::from_secs(1));
+        assert!(cp.flush_if_due().is_err(), "tried again once due");
     }
 
     #[test]

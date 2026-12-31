@@ -26,41 +26,48 @@ fn char_columns(c: char) -> usize {
 /// Measured in columns, not characters: a CJK or emoji character takes
 /// two, and counting it as one left a "shortened" path still wider than
 /// its room, for ratatui to cut at the right — losing the tail this keeps.
+///
+/// Measured as ratatui will draw it: grapheme by grapheme, each as wide as
+/// its cell says. A second measure here — the string's width to decide
+/// whether it fits, its characters' to cut it — disagreed with itself on an
+/// emoji sequence (a base and U+FE0F are two columns together, one and none
+/// apart), kept head and tail that overlapped, and returned more than the
+/// whole name. And ratatui gives a halfwidth dakuten a column more than
+/// unicode-width does, so a name that "fit" was cut at the right all the same.
 pub(crate) fn truncate_middle(s: &str, max: usize) -> String {
+    use ratatui::buffer::CellWidth;
     if max == 0 {
         return String::new();
     }
-    if columns(s) <= max {
+    // What `Buffer::set_stringn` draws, and in how many cells each.
+    let span = Span::raw(s);
+    let drawn: Vec<(&str, usize)> = span
+        .styled_graphemes(Style::default())
+        .map(|g| (g.symbol, usize::from(g.symbol.cell_width())))
+        .collect();
+    if drawn.iter().map(|(_, w)| w).sum::<usize>() <= max {
         return s.to_string();
     }
     if max == 1 {
         return "…".into();
     }
     let keep = max - 1;
-    let mut head = String::new();
+    let mut head = 0;
     let mut head_w = 0;
-    for c in s.chars() {
-        let w = char_columns(c);
-        if head_w + w > keep / 2 {
-            break;
-        }
-        head.push(c);
-        head_w += w;
+    while head < drawn.len() && head_w + drawn[head].1 <= keep / 2 {
+        head_w += drawn[head].1;
+        head += 1;
     }
     // Whatever the head left over, a wide character not fitting, goes to
-    // the tail.
-    let mut tail = Vec::new();
+    // the tail, which stops short of the head: nothing is shown twice.
+    let mut tail = drawn.len();
     let mut tail_w = 0;
-    for c in s.chars().rev() {
-        let w = char_columns(c);
-        if tail_w + w > keep - head_w {
-            break;
-        }
-        tail.push(c);
-        tail_w += w;
+    while tail > head && tail_w + drawn[tail - 1].1 <= keep - head_w {
+        tail_w += drawn[tail - 1].1;
+        tail -= 1;
     }
-    let tail: String = tail.into_iter().rev().collect();
-    format!("{head}…{tail}")
+    let text = |part: &[(&str, usize)]| part.iter().map(|(g, _)| *g).collect::<String>();
+    format!("{}…{}", text(&drawn[..head]), text(&drawn[tail..]))
 }
 
 /// Columns the timestamp takes before a log message: `" [HH:MM:SS] "`.
@@ -910,6 +917,49 @@ mod tests {
         let out = truncate_middle(s, 9);
         assert!(out.starts_with('日') && out.ends_with('語'), "{out:?}");
         assert_eq!(truncate_middle(s, 18), s);
+    }
+
+    /// Columns ratatui draws `s` in, given all the room it could want.
+    fn drawn(s: &str) -> usize {
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 500, 1));
+        buf.set_stringn(0, 0, s, 500, ratatui::style::Style::default())
+            .0 as usize
+    }
+
+    /// The head and tail `out` kept of `s`, checked to be its two ends
+    /// with nothing of `s` in both.
+    fn assert_cut_from(out: &str, s: &str) {
+        let (head, tail) = out.split_once('…').expect("shortened");
+        assert!(s.starts_with(head) && s.ends_with(tail), "{out:?}");
+        assert!(head.len() + tail.len() < s.len(), "{out:?} repeats itself");
+    }
+
+    /// Fitted by one measure and cut by another, a name of emoji sequences
+    /// (a base and U+FE0F: two columns as a string, one and none as
+    /// characters) kept more than all of itself, 79 columns for a slot of 40.
+    #[test]
+    fn truncate_middle_fits_emoji_sequences_without_repeating_them() {
+        let s = "©\u{FE0F}".repeat(30);
+        for max in 2..=59 {
+            let out = truncate_middle(&s, max);
+            assert!(drawn(&out) <= max, "{max}: {out:?} is {}", drawn(&out));
+            assert_cut_from(&out, &s);
+        }
+        assert_eq!(drawn(&truncate_middle(&s, 40)), 39, "a pair never splits");
+        assert_eq!(truncate_middle(&s, 60), s);
+    }
+
+    /// ratatui gives a halfwidth dakuten a column more than unicode-width
+    /// does: thirty `ｶﾞ` were measured narrower than they were drawn, and
+    /// what was returned as fitting was cut at the right.
+    #[test]
+    fn truncate_middle_measures_as_ratatui_draws() {
+        let s = "ｶ\u{FF9E}".repeat(30);
+        let out = truncate_middle(&s, 40);
+        assert!(drawn(&out) <= 40, "{out:?} is {}", drawn(&out));
+        assert_cut_from(&out, &s);
+        let s = "ﾊ\u{FF9F}".repeat(30);
+        assert!(drawn(&truncate_middle(&s, 40)) <= 40);
     }
 
     /// A wide path was "shortened" to more than its room, and ratatui cut

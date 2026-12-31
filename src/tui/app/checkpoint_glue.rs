@@ -87,6 +87,22 @@ impl App {
         }
     }
 
+    /// Write the marks whose debounce interval is over. Called every turn
+    /// of the run loop, which is what makes the interval a bound: a mark
+    /// held back was otherwise written only by the next mark, and after a
+    /// few small files one long transfer sends none until it ends. Nearly
+    /// always this is two comparisons per checkpoint and no write.
+    ///
+    /// A failure goes to the debug log only: the next mark's write says it
+    /// in the pane, and this would say it again every interval.
+    pub(super) fn write_due_checkpoints(&mut self) {
+        for cp in self.active_checkpoints.values_mut() {
+            if let Err(e) = cp.flush_if_due() {
+                tracing::warn!("debounced checkpoint write failed: {e}");
+            }
+        }
+    }
+
     /// Follow the connected session to its new name `new`: move its
     /// checkpoint files, and point the ones tracked in memory at them.
     ///
@@ -555,6 +571,16 @@ impl App {
         let Some(t) = self.batch_tallies.remove(&batch_id) else {
             return;
         };
+        // The batch's last marks, held back if its last job completed
+        // inside the debounce window: written now, once per batch, rather
+        // than left for the run loop to get to. A checkpoint is still here
+        // only when something is left to resume, which is when what is
+        // already done must not be taken for undone.
+        if let Some(cp) = self.active_checkpoints.get_mut(&t.kind)
+            && let Err(e) = cp.flush_if_dirty()
+        {
+            self.push_log(LogLevel::Warn, format!("checkpoint save failed: {e}"));
+        }
         let kind = t.kind.as_str();
         if t.failed > 0 {
             let key = match t.kind {

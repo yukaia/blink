@@ -227,22 +227,32 @@ fn leave_screen(out: &mut impl io::Write) -> io::Result<()> {
 }
 
 /// Resolves when blink is told to end from outside: SIGTERM (`kill`, a
-/// shutdown) or SIGHUP (its terminal closed). Their default is to end the
-/// process on the spot, which left the shell in raw mode on the alternate
-/// screen, and lost the checkpoint marks not yet written. Never resolves off
-/// Unix. The signals are caught from the call on, not from the first poll.
+/// shutdown), SIGHUP (its terminal closed), or a SIGINT or SIGQUIT sent by
+/// another process. Their default is to end the process on the spot, which
+/// left the shell in raw mode on the alternate screen, and lost the
+/// checkpoint marks not yet written. Never resolves off Unix. The signals
+/// are caught from the call on, not from the first poll.
+///
+/// The keyboard sends neither of the last two here: in raw mode Ctrl+C and
+/// Ctrl+\ arrive as keys, and Ctrl+C asks before quitting. So one that
+/// does arrive is a `kill -INT`, and means what SIGTERM means.
 pub(crate) fn stop_signal() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut caught: Vec<_> = [SignalKind::terminate(), SignalKind::hangup()]
-            .into_iter()
-            .filter_map(|kind| {
-                signal(kind)
-                    .inspect_err(|e| tracing::warn!("can't catch a signal: {e}"))
-                    .ok()
-            })
-            .collect();
+        let mut caught: Vec<_> = [
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+            SignalKind::quit(),
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            signal(kind)
+                .inspect_err(|e| tracing::warn!("can't catch a signal: {e}"))
+                .ok()
+        })
+        .collect();
         std::future::poll_fn(move |cx| {
             if caught.iter_mut().any(|s| s.poll_recv(cx).is_ready()) {
                 std::task::Poll::Ready(())
@@ -314,6 +324,33 @@ async fn run_app(mut app: App, mouse: bool, warnings: Vec<String>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::{enter_screen, first_failure, leave_screen, undo_on_failure};
+
+    /// Each signal that ends blink from outside is caught: uncaught, it
+    /// ends the process with the terminal raw and on the alternate screen.
+    /// SIGINT and SIGQUIT count — in raw mode Ctrl+C and Ctrl+\ are keys,
+    /// so those two only ever come from a `kill`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_signal_that_ends_blink_from_outside_is_caught() {
+        use tokio::signal::unix::{SignalKind, signal};
+        for kind in [
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+            SignalKind::quit(),
+        ] {
+            // Held so the signal is survivable if `stop_signal` doesn't
+            // catch it: the test fails rather than taking the run with it.
+            let _keeps_the_test_alive = signal(kind).unwrap();
+            let stop = super::stop_signal();
+            // SAFETY: `raise` with a valid signal number, which has a
+            // handler installed just above.
+            assert_eq!(unsafe { libc::raise(kind.as_raw_value()) }, 0);
+            tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+                .await
+                .unwrap_or_else(|_| panic!("signal {} was not caught", kind.as_raw_value()));
+        }
+    }
 
     #[test]
     fn a_failed_step_after_raw_mode_undoes_it() {

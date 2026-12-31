@@ -385,6 +385,23 @@ impl App {
                 if connection != self.connection || dir != self.remote.path {
                     return;
                 }
+                // The user has since opened something over the file list.
+                // Following the link now would move the pane under it — a
+                // rename or new folder typed there is sent in whatever
+                // folder the pane shows on Enter — or start a download
+                // behind it. Said, unlike the answers above: the user asked
+                // for this one and is still where they asked.
+                if self.screen != Screen::Main {
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "`{}` was not opened: its answer arrived after \
+                             something else was opened; open it again",
+                            crate::error::sanitize(name)
+                        ),
+                    );
+                    return;
+                }
                 if is_dir {
                     if let Some(path) = crate::transport::join_remote(&dir, &name) {
                         self.refresh_remote_pane(path);
