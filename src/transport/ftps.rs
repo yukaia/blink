@@ -138,7 +138,9 @@ fn recorded_certificate(captured: &Mutex<Option<String>>) -> Result<String> {
 }
 
 pub struct FtpsTransport {
-    stream: AsyncRustlsFtpStream,
+    /// `None` once a call has kept the connection for itself. See
+    /// `delegate_ftp_transport!`.
+    stream: Option<AsyncRustlsFtpStream>,
     /// What [`Self::reopen`] connects with, carrying the pin the first
     /// connect saw — see [`pinned_session`]. See `delegate_ftp_transport!`.
     session: Session,
@@ -179,7 +181,7 @@ impl FtpsTransport {
         };
         let (stream, new_pin) = Self::open(session, password, Some(&prompt)).await?;
         let transport = Self {
-            stream,
+            stream: Some(stream),
             session: pinned_session(session, new_pin.as_ref().map(|p| p.sha256.as_str())),
             password: password.map(|p| Zeroizing::new(p.to_string())),
             broken: false,
@@ -193,7 +195,7 @@ impl FtpsTransport {
     async fn reopen(&mut self) -> Result<()> {
         let password = self.password.as_ref().map(|p| p.as_str());
         let (stream, _) = Self::open(&self.session, password, None).await?;
-        self.stream = stream;
+        self.stream = Some(stream);
         Ok(())
     }
 

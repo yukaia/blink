@@ -4,8 +4,8 @@
 //! different `T` parameters (`AsyncNoTlsStream` vs `AsyncRustlsStream`).
 //! Since the generic struct provides identical methods regardless of `T`,
 //! this module provides a macro that generates a full [`Transport`] impl
-//! for any wrapper type that has a `stream: ImplAsyncFtpStream<T>` field,
-//! a `broken: bool` field, and an `async fn reopen(&mut self)` that
+//! for any wrapper type that has a `stream: Option<ImplAsyncFtpStream<T>>`
+//! field, a `broken: bool` field, and an `async fn reopen(&mut self)` that
 //! replaces `stream` with a fresh connection and login.
 //!
 //! [`Transport`]: crate::transport::Transport
@@ -21,6 +21,13 @@ macro_rules! delegate_ftp_transport {
         /// the next call opens a fresh one, with the session and password
         /// the transport kept, before it runs. The call that broke it is not
         /// retried; it may have just waited out a minute-long deadline.
+        ///
+        /// A call can also keep the connection for itself, leaving `stream`
+        /// empty: an upload does while it replaces a file, when a command
+        /// went unanswered after the upload was already in place — the
+        /// upload succeeded, so no error says the connection is spent — or
+        /// when its caller was dropped and it is finishing alone. See
+        /// `rename_into_place_to_the_end`.
         impl $ty {
             /// Reconnect if the last call left the connection broken, then
             /// count it broken until the call about to run settles, so a
@@ -48,7 +55,8 @@ macro_rules! delegate_ftp_transport {
             }
 
             fn settle<T>(&mut self, result: $crate::error::Result<T>) -> $crate::error::Result<T> {
-                self.broken = matches!(result, Err($crate::error::BlinkError::Disconnected(_)));
+                self.broken = self.stream.is_none()
+                    || matches!(result, Err($crate::error::BlinkError::Disconnected(_)));
                 result
             }
         }
@@ -64,8 +72,8 @@ macro_rules! delegate_ftp_transport {
                 remote_path: &str,
             ) -> $crate::error::Result<$crate::transport::Listing> {
                 self.begin_call().await?;
-                let result =
-                    $crate::transport::ftp_impl::ftp_list(&mut self.stream, remote_path).await;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let result = $crate::transport::ftp_impl::ftp_list(stream, remote_path).await;
                 self.settle(result)
             }
 
@@ -79,8 +87,9 @@ macro_rules! delegate_ftp_transport {
             ) -> $crate::error::Result<()> {
                 self.begin_call().await?;
                 let origin = $crate::transport::origin_of(&self.session);
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result = $crate::transport::ftp_impl::ftp_download(
-                    &mut self.stream,
+                    stream,
                     remote_path,
                     local_path,
                     progress,
@@ -118,8 +127,9 @@ macro_rules! delegate_ftp_transport {
                 >,
             ) -> $crate::error::Result<()> {
                 self.begin_call().await?;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result = $crate::transport::ftp_impl::ftp_upload_direct(
-                    &mut self.stream,
+                    stream,
                     local_path,
                     remote_path,
                     progress,
@@ -133,9 +143,9 @@ macro_rules! delegate_ftp_transport {
                 dir: &str,
             ) -> $crate::error::Result<$crate::transport::ProbeReport> {
                 self.begin_call().await?;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result =
-                    $crate::transport::ftp_impl::ftp_probe_upload_folder(&mut self.stream, dir)
-                        .await;
+                    $crate::transport::ftp_impl::ftp_probe_upload_folder(stream, dir).await;
                 self.settle(result)
             }
 
@@ -149,13 +159,11 @@ macro_rules! delegate_ftp_transport {
                 // listing.
                 $crate::transport::ftp_impl::check_ftp_path("rnto", to)?;
                 self.begin_call().await?;
-                let target = $crate::transport::ftp_impl::ftp_metadata(&mut self.stream, to).await;
-                match self.settle(target)? {
-                    Some(_) => Err($crate::error::BlinkError::transport(format!(
-                        "rename {from} -> {to}: {to} already exists"
-                    ))),
-                    None => self.rename_over(from, to).await,
-                }
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let free =
+                    $crate::transport::ftp_impl::ftp_rename_target_is_free(stream, from, to).await;
+                self.settle(free)?;
+                self.rename_over(from, to).await
             }
 
             async fn rename_over(&mut self, from: &str, to: &str) -> $crate::error::Result<()> {
@@ -168,10 +176,11 @@ macro_rules! delegate_ftp_transport {
                 $crate::transport::ftp_impl::check_ftp_path("rnto", to)?;
                 let label = format!("{from} -> {to}");
                 self.begin_call().await?;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result = $crate::transport::ftp_impl::timed_ftp(
                     "rename",
                     &label,
-                    self.stream.rename(from, to),
+                    stream.rename(from, to),
                 )
                 .await;
                 self.settle(result)
@@ -180,10 +189,11 @@ macro_rules! delegate_ftp_transport {
             async fn delete_file(&mut self, remote_path: &str) -> $crate::error::Result<()> {
                 $crate::transport::ftp_impl::check_ftp_path("dele", remote_path)?;
                 self.begin_call().await?;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result = $crate::transport::ftp_impl::timed_ftp(
                     "dele",
                     remote_path,
-                    self.stream.rm(remote_path),
+                    stream.rm(remote_path),
                 )
                 .await;
                 self.settle(result)
@@ -195,19 +205,17 @@ macro_rules! delegate_ftp_transport {
                 recursive: bool,
             ) -> $crate::error::Result<()> {
                 self.begin_call().await?;
-                let result = $crate::transport::ftp_impl::ftp_delete_dir(
-                    &mut self.stream,
-                    remote_path,
-                    recursive,
-                )
-                .await;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let result =
+                    $crate::transport::ftp_impl::ftp_delete_dir(stream, remote_path, recursive)
+                        .await;
                 self.settle(result)
             }
 
             async fn mkdir(&mut self, remote_path: &str) -> $crate::error::Result<()> {
                 self.begin_call().await?;
-                let result =
-                    $crate::transport::ftp_impl::ftp_mkdir(&mut self.stream, remote_path).await;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let result = $crate::transport::ftp_impl::ftp_mkdir(stream, remote_path).await;
                 self.settle(result)
             }
 
@@ -216,8 +224,8 @@ macro_rules! delegate_ftp_transport {
                 remote_path: &str,
             ) -> $crate::error::Result<Option<$crate::transport::RemoteEntry>> {
                 self.begin_call().await?;
-                let result =
-                    $crate::transport::ftp_impl::ftp_metadata(&mut self.stream, remote_path).await;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let result = $crate::transport::ftp_impl::ftp_metadata(stream, remote_path).await;
                 self.settle(result)
             }
 
@@ -227,21 +235,20 @@ macro_rules! delegate_ftp_transport {
                 limit: u64,
             ) -> $crate::error::Result<bytes::Bytes> {
                 self.begin_call().await?;
-                let result = $crate::transport::ftp_impl::ftp_read_to_bytes(
-                    &mut self.stream,
-                    remote_path,
-                    limit,
-                )
-                .await;
+                let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
+                let result =
+                    $crate::transport::ftp_impl::ftp_read_to_bytes(stream, remote_path, limit)
+                        .await;
                 self.settle(result)
             }
 
             async fn close(&mut self) -> $crate::error::Result<()> {
                 // A server that stalled a call won't answer this either, so
                 // it isn't asked; any other gets the usual deadline.
-                if !self.broken {
-                    let _ = $crate::transport::ftp_impl::timed_ftp("quit", "", self.stream.quit())
-                        .await;
+                if !self.broken
+                    && let Some(stream) = self.stream.as_mut()
+                {
+                    let _ = $crate::transport::ftp_impl::timed_ftp("quit", "", stream.quit()).await;
                 }
                 Ok(())
             }
@@ -259,9 +266,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
-use suppaftp::FtpError;
 use suppaftp::list::ListParser;
 use suppaftp::tokio::{ImplAsyncFtpStream, TokioTlsStream};
+use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -504,6 +511,37 @@ pub(crate) fn check_ftp_path(op: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The connection a call runs on. `begin_call` has reopened it by now if it
+/// was gone, so there is one; an error rather than a panic if not.
+pub(crate) fn live<S>(slot: &mut Option<S>) -> Result<&mut S> {
+    slot.as_mut()
+        .ok_or_else(|| BlinkError::disconnected("the connection is closed"))
+}
+
+/// The most a LIST reply may hold. suppaftp's `list` reads until the server
+/// closes the data connection, however much that is, so a server could
+/// send a listing, or a single line of one, without end. At under 100
+/// bytes a line this is some hundreds of thousands of entries, well past
+/// [`MAX_QUEUED_JOBS`], the most a walk will take on anyway.
+pub(crate) const MAX_LISTING_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(not(test))]
+fn listing_limit() -> usize {
+    MAX_LISTING_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// As [`OP_TIMEOUT`]: a test of the limit can't serve 64 MiB.
+    pub(super) static LISTING_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_LISTING_BYTES) };
+}
+
+#[cfg(test)]
+fn listing_limit() -> usize {
+    LISTING_LIMIT.get()
+}
+
 /// Run an FTP control-channel call with a deadline and classify the
 /// result. On timeout: `Disconnected`. On underlying error:
 /// [`map_ftp`]. Combines the timeout and the error-mapping that every
@@ -579,12 +617,72 @@ async fn list_all<T: TokioTlsStream + Send>(
     remote_path: &str,
 ) -> Result<Vec<String>> {
     let with_a = format!("-a {remote_path}");
-    match timed_ftp(op, remote_path, stream.list(Some(&with_a))).await {
-        Ok(lines) if lines.iter().any(|l| !l.starts_with("total ")) => Ok(lines),
+    match read_listing(stream, op, remote_path, &with_a).await {
+        Ok(Some(lines)) if lines.iter().any(|l| !l.starts_with("total ")) => return Ok(lines),
+        // A plain LIST would be as large, and read to the limit again.
+        Ok(None) => return Err(listing_too_large(op, remote_path)),
         // A dead connection won't answer a plain LIST either.
-        Err(e @ BlinkError::Disconnected(_)) => Err(e),
-        _ => timed_ftp(op, remote_path, stream.list(Some(remote_path))).await,
+        Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+        _ => {}
     }
+    read_listing(stream, op, remote_path, remote_path)
+        .await?
+        .ok_or_else(|| listing_too_large(op, remote_path))
+}
+
+fn listing_too_large(op: &str, remote_path: &str) -> BlinkError {
+    BlinkError::transport(format!(
+        "{op} {remote_path}: the listing is larger than {} MiB",
+        listing_limit() / (1024 * 1024),
+    ))
+}
+
+/// `LIST arg`, as its lines; `None` when it passes [`listing_limit`].
+///
+/// suppaftp's own `list` isn't used: it buffers the whole reply, and one
+/// future covers it all, so the only deadline it can be given is one for
+/// the whole listing. That failed a large folder over a slow link however
+/// steadily it arrived, as it did a preview (see [`ftp_read_to_bytes`]).
+/// Read here instead, the control-channel steps get the op deadline and the
+/// data an idle one.
+///
+/// Past the limit the transfer is dropped unfinished, as an oversized
+/// preview is, and the connection stays usable.
+async fn read_listing<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    op: &str,
+    remote_path: &str,
+    arg: &str,
+) -> Result<Option<Vec<String>>> {
+    // The replies suppaftp's `list` accepts.
+    let opened = stream.custom_data_command(
+        format!("LIST {arg}"),
+        &[Status::AboutToSend, Status::AlreadyOpen],
+    );
+    let (_, mut reader) = timed_ftp(op, remote_path, opened).await?;
+    let limit = listing_limit();
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = data_io(op, remote_path, reader.read(&mut chunk)).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > limit {
+            return Ok(None);
+        }
+    }
+    timed_ftp(op, remote_path, reader.finish()).await?;
+    // Lossy UTF-8, CRLF or bare LF, blank lines dropped: as suppaftp
+    // decodes a listing.
+    let lines = raw
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect();
+    Ok(Some(lines))
 }
 
 pub async fn ftp_list<T: TokioTlsStream + Send>(
@@ -679,15 +777,9 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
     // timeout ends the download as a dropped connection: the call was cut
     // short, so its late reply would be read as the next command's — SIZE's
     // as MDTM's, MDTM's as REST's refusal, which threw the partial away.
-    let reported_size = optional_reply("size", remote_path, stream.size(remote_path))
-        .await?
-        .map(|n| n as u64);
+    let reported_size = optional_value(stream, "SIZE", remote_path, parse_size).await?;
     let total = reported_size.unwrap_or(0);
-    let reported_mtime = optional_reply("mdtm", remote_path, stream.mdtm(remote_path))
-        .await?
-        // MDTM is UTC by RFC 3659, and suppaftp hands it back zoneless.
-        .and_then(|t| jiff::tz::TimeZone::UTC.to_timestamp(t).ok())
-        .and_then(|t| u64::try_from(t.as_second()).ok());
+    let reported_mtime = optional_value(stream, "MDTM", remote_path, parse_mdtm).await?;
     let stamp = super::RemoteStamp {
         size: reported_size,
         mtime: reported_mtime,
@@ -798,18 +890,65 @@ pub async fn ftp_download<T: TokioTlsStream + Send + 'static>(
     Ok(())
 }
 
-/// The answer to a command the transfer can do without (SIZE, MDTM):
-/// `Ok(None)` for an error reply, but a timeout is a dropped connection.
-async fn optional_reply<T>(
-    op: &str,
+/// The answer to a command the transfer can do without (`verb` is SIZE or
+/// MDTM): `Ok(None)` for an error reply, but a timeout is a dropped
+/// connection.
+///
+/// `Ok(None)` too for a `213` whose text `parse` can't read. suppaftp's
+/// `size` and `mdtm` answer that with `BadResponse`, the error they also
+/// give for a reply that isn't one at all, and that one does leave the
+/// connection out of step: so the two can't be told apart afterwards, and
+/// a server with an odd SIZE reply failed every download as a lost
+/// connection. Sent as a custom command, a reply suppaftp has read whole is
+/// parsed here, and only its text can be at fault.
+async fn optional_value<T: TokioTlsStream + Send, V>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    verb: &str,
     path: &str,
-    fut: impl std::future::Future<Output = std::result::Result<T, FtpError>>,
-) -> Result<Option<T>> {
-    match timed_ftp(op, path, fut).await {
-        Ok(v) => Ok(Some(v)),
+    parse: fn(&str) -> Option<V>,
+) -> Result<Option<V>> {
+    let op = verb.to_ascii_lowercase();
+    let reply = stream.custom_command(format!("{verb} {path}"), &[Status::File]);
+    match timed_ftp(&op, path, reply).await {
+        Ok(reply) => Ok(parse(&String::from_utf8_lossy(&reply.body))),
         Err(e @ BlinkError::Disconnected(_)) => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// The value of a `213` reply: what follows the code.
+fn reply_value(reply: &str) -> Option<&str> {
+    let (_, value) = reply.trim_end().rsplit_once(char::is_whitespace)?;
+    Some(value)
+}
+
+/// The byte count in a SIZE reply, `213 1024`.
+fn parse_size(reply: &str) -> Option<u64> {
+    reply_value(reply)?.parse().ok()
+}
+
+/// The time in an MDTM reply, `213 20260101120000`, as Unix seconds. It is
+/// UTC by RFC 3659, which also allows a fraction after the seconds.
+fn parse_mdtm(reply: &str) -> Option<u64> {
+    let value = reply_value(reply)?;
+    let (digits, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if digits.len() != 14 || !all_digits(digits) || !all_digits(fraction) {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| digits[range].parse::<i8>().ok();
+    let time = jiff::civil::DateTime::new(
+        digits[..4].parse().ok()?,
+        field(4..6)?,
+        field(6..8)?,
+        field(8..10)?,
+        field(10..12)?,
+        field(12..14)?,
+        0,
+    )
+    .ok()?;
+    let time = jiff::tz::TimeZone::UTC.to_timestamp(time).ok()?;
+    u64::try_from(time.as_second()).ok()
 }
 
 /// Open `remote_path` for reading from byte `offset`: REST when it isn't 0,
@@ -825,8 +964,8 @@ async fn open_retr<T: TokioTlsStream + Send + 'static>(
     timed_ftp("retr", remote_path, stream.retr_as_stream(remote_path)).await
 }
 
-pub async fn ftp_upload<T: TokioTlsStream + Send>(
-    stream: &mut ImplAsyncFtpStream<T>,
+pub async fn ftp_upload<T: TokioTlsStream + Send + 'static>(
+    slot: &mut Option<ImplAsyncFtpStream<T>>,
     local_path: &Path,
     remote_path: &str,
     progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
@@ -841,8 +980,90 @@ pub async fn ftp_upload<T: TokioTlsStream + Send>(
     // channel's state is uncertain, so we don't risk further commands to
     // clean it up.
     let part = super::remote_part_path(remote_path);
-    ftp_store(stream, local_path, &part, remote_path, progress).await?;
-    ftp_rename_into_place(stream, &part, remote_path).await
+    ftp_store(live(slot)?, local_path, &part, remote_path, progress).await?;
+    rename_into_place_to_the_end(slot, part, remote_path).await
+}
+
+/// [`ftp_rename_into_place`], on a task of its own that owns the
+/// connection, so it runs to its end even when the caller doesn't.
+///
+/// Cancelling a transfer aborts the worker's task, which drops whatever it
+/// was awaiting. Replacing a file is up to three renames and a delete; cut
+/// between moving the old file aside and renaming the upload into place,
+/// it left nothing under the name at all. On its own task the sequence
+/// finishes, or puts the old file back, whoever is still waiting for it.
+///
+/// The connection comes back into `slot` only if the caller is still there
+/// and every command on it was answered. Otherwise `slot` stays empty, and
+/// the transport reconnects before its next call.
+async fn rename_into_place_to_the_end<T: TokioTlsStream + Send + 'static>(
+    slot: &mut Option<ImplAsyncFtpStream<T>>,
+    part: String,
+    remote_path: &str,
+) -> Result<()> {
+    let mut stream = slot
+        .take()
+        .ok_or_else(|| BlinkError::disconnected("the connection is closed"))?;
+    let remote = remote_path.to_string();
+    let sequence = tokio::spawn(async move {
+        let mut steps = ReplaceSteps {
+            stream: &mut stream,
+            lost: false,
+        };
+        let placed = ftp_rename_into_place(&mut steps, &part, &remote).await;
+        let in_step = !steps.lost;
+        (placed, in_step.then_some(stream))
+    });
+    match sequence.await {
+        Ok((placed, stream)) => {
+            *slot = stream;
+            placed
+        }
+        // The task panicked, and the connection went with it.
+        Err(e) => Err(BlinkError::disconnected(format!(
+            "rename {remote_path}: {e}"
+        ))),
+    }
+}
+
+/// The connection [`ftp_rename_into_place`] works on, and whether a command
+/// on it has gone unanswered. Once one has, no later step is sent: its
+/// reply would be read as the next command's.
+struct ReplaceSteps<'a, T: TokioTlsStream + Send> {
+    stream: &'a mut ImplAsyncFtpStream<T>,
+    lost: bool,
+}
+
+impl<T: TokioTlsStream + Send> ReplaceSteps<'_, T> {
+    fn in_step(&self) -> Result<()> {
+        if self.lost {
+            return Err(BlinkError::disconnected("the connection was lost"));
+        }
+        Ok(())
+    }
+
+    fn note<V>(&mut self, result: Result<V>) -> Result<V> {
+        self.lost |= matches!(result, Err(BlinkError::Disconnected(_)));
+        result
+    }
+
+    async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.in_step()?;
+        let renamed = ftp_rename(self.stream, from, to).await;
+        self.note(renamed)
+    }
+
+    async fn metadata(&mut self, path: &str) -> Result<Option<RemoteEntry>> {
+        self.in_step()?;
+        let entry = ftp_metadata(self.stream, path).await;
+        self.note(entry)
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<()> {
+        self.in_step()?;
+        let deleted = timed_ftp("dele", path, self.stream.rm(path)).await;
+        self.note(deleted)
+    }
 }
 
 /// Upload `local_path` straight to `remote_path`, for a folder that
@@ -901,8 +1122,8 @@ async fn ftp_store<T: TokioTlsStream + Send>(
     // it (a quota cut, a truncating proxy). Where SIZE answers, it must
     // match, as a download's must; the partial is left for the next
     // attempt to overwrite.
-    if let Some(stored) = optional_reply("size", part, stream.size(part)).await?
-        && stored as u64 != done
+    if let Some(stored) = optional_value(stream, "SIZE", part, parse_size).await?
+        && stored != done
     {
         return Err(BlinkError::transport(format!(
             "stor {remote_path}: sent {done} bytes, but the server stored {stored}"
@@ -914,22 +1135,21 @@ async fn ftp_store<T: TokioTlsStream + Send>(
 /// Move the fully-stored `part` onto `remote_path`, making room for it
 /// when a file is in the way.
 async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
-    stream: &mut ImplAsyncFtpStream<T>,
+    steps: &mut ReplaceSteps<'_, T>,
     part: &str,
     remote_path: &str,
 ) -> Result<()> {
-    let part = part.to_string();
     // Move the fully-stored `.blink-part` onto the final name. Whether RNTO
     // replaces an existing target is server-dependent: try the rename
     // first, and when it's refused, make room and retry once.
-    let Err(refused) = ftp_rename(stream, &part, remote_path).await else {
+    let Err(refused) = steps.rename(part, remote_path).await else {
         return Ok(());
     };
     // A dead control channel won't recover by retrying.
     if matches!(refused, BlinkError::Disconnected(_)) {
         return Err(refused);
     }
-    match ftp_metadata(stream, remote_path).await {
+    match steps.metadata(remote_path).await {
         // A folder is not this upload's to replace.
         Ok(Some(entry)) if entry.kind == EntryKind::Directory => Err(refused),
         // A file in the way: move it aside rather than delete it, so it
@@ -937,17 +1157,23 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
         // `transport::remote_aside_path`.
         Ok(Some(_)) => {
             let aside = super::remote_aside_path(remote_path);
-            if ftp_rename(stream, remote_path, &aside).await.is_err() {
-                return Err(refused);
+            match steps.rename(remote_path, &aside).await {
+                Ok(()) => {}
+                // Not a refusal: there is no telling whether it moved.
+                Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+                Err(_) => return Err(refused),
             }
-            match ftp_rename(stream, &part, remote_path).await {
+            match steps.rename(part, remote_path).await {
                 Ok(()) => {
-                    if let Err(e) = timed_ftp("dele", &aside, stream.rm(&aside)).await {
+                    // The upload is in place either way. After a DELE that
+                    // went unanswered, `steps` keeps the connection from
+                    // being used again.
+                    if let Err(e) = steps.delete(&aside).await {
                         tracing::warn!(path = %aside, error = %e, "could not remove the replaced file");
                     }
                     Ok(())
                 }
-                Err(failed) => match ftp_rename(stream, &aside, remote_path).await {
+                Err(failed) => match steps.rename(&aside, remote_path).await {
                     Ok(()) => Err(failed),
                     Err(_) => Err(BlinkError::transport(format!(
                         "{failed}; the file it was replacing is now at {aside}"
@@ -965,11 +1191,13 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
         // once as it stands and its error says what is in the way.
         _ => {
             let aside = super::remote_aside_path(remote_path);
-            if ftp_rename(stream, remote_path, &aside).await.is_err() {
-                return ftp_rename(stream, &part, remote_path).await;
+            match steps.rename(remote_path, &aside).await {
+                Ok(()) => {}
+                Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+                Err(_) => return steps.rename(part, remote_path).await,
             }
-            if let Err(failed) = ftp_rename(stream, &part, remote_path).await {
-                return match ftp_rename(stream, &aside, remote_path).await {
+            if let Err(failed) = steps.rename(part, remote_path).await {
+                return match steps.rename(&aside, remote_path).await {
                     Ok(()) => Err(failed),
                     Err(_) => Err(BlinkError::transport(format!(
                         "{failed}; what was at {remote_path} is now at {aside}"
@@ -979,11 +1207,19 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
             // What was moved aside may be a folder the listing couldn't
             // show, which DELE refuses. It is not this upload's to replace:
             // undo both renames and leave everything as it was.
-            if timed_ftp("dele", &aside, stream.rm(&aside)).await.is_ok() {
-                return Ok(());
+            match steps.delete(&aside).await {
+                Ok(()) => return Ok(()),
+                // No answer is not a refusal, and nothing can be undone on
+                // a connection that's gone. The upload is in place, so it
+                // succeeded; what it replaced stays where it was moved.
+                Err(e @ BlinkError::Disconnected(_)) => {
+                    tracing::warn!(path = %aside, error = %e, "could not remove what the upload replaced");
+                    return Ok(());
+                }
+                Err(_) => {}
             }
-            let undone = ftp_rename(stream, remote_path, &part).await.is_ok()
-                && ftp_rename(stream, &aside, remote_path).await.is_ok();
+            let undone = steps.rename(remote_path, part).await.is_ok()
+                && steps.rename(&aside, remote_path).await.is_ok();
             Err(if undone {
                 refused
             } else {
@@ -1184,24 +1420,85 @@ pub async fn ftp_mkdir<T: TokioTlsStream + Send>(
     remote_path: &str,
 ) -> Result<()> {
     check_ftp_path("mkd", remote_path)?;
-    if let Ok(Some(existing)) = ftp_metadata(stream, remote_path).await {
-        // A symlink counts: FTP can't say what it points at, and SFTP,
-        // which can, accepts one to a folder. If it points elsewhere, the
-        // uploads into it fail, saying so.
-        if existing.is_dir() || existing.kind == EntryKind::Symlink {
-            return Ok(());
+    match ftp_metadata(stream, remote_path).await {
+        Ok(Some(existing)) => {
+            // A symlink counts: FTP can't say what it points at, and SFTP,
+            // which can, accepts one to a folder. If it points elsewhere,
+            // the uploads into it fail, saying so.
+            if existing.is_dir() || existing.kind == EntryKind::Symlink {
+                return Ok(());
+            }
+            return Err(BlinkError::transport(format!(
+                "mkdir {remote_path}: path exists and is not a directory"
+            )));
         }
-        return Err(BlinkError::transport(format!(
-            "mkdir {remote_path}: path exists and is not a directory"
-        )));
+        // The listing was cut short, so its reply may still arrive: MKD on
+        // this connection would be answered with it.
+        Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+        // A parent that can't be listed says nothing; MKD will.
+        _ => {}
     }
     timed_ftp("mkd", remote_path, stream.mkdir(remote_path)).await
+}
+
+/// What the parent's listing says of a path.
+enum Stat {
+    Found(RemoteEntry),
+    Absent,
+    /// No line parsed with its name, but one that didn't parse could be
+    /// its line.
+    Unreadable,
+}
+
+/// Whether the unparsable listing `line` could be the one for `name`: it
+/// ends with the name as a whole word, or with the name and a link target.
+/// Whatever the format, the name comes last.
+fn could_be_the_line_for(line: &str, name: &str) -> bool {
+    let ends_a_field = |before: &str| before.is_empty() || before.ends_with(char::is_whitespace);
+    line.strip_suffix(name).is_some_and(ends_a_field)
+        || line
+            .match_indices(&format!("{name} -> "))
+            .any(|(at, _)| ends_a_field(&line[..at]))
+}
+
+/// Stop a plain rename whose target exists, or may: see the `rename` of
+/// `delegate_ftp_transport!`.
+///
+/// "May" is a target whose own listing line couldn't be parsed. That read
+/// as absent, so the rename went ahead and replaced the file. Only such a
+/// line stops it, not any unparsable line in the folder: one odd entry
+/// would otherwise end every rename beside it.
+pub async fn ftp_rename_target_is_free<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    match ftp_stat(stream, to).await? {
+        Stat::Absent => Ok(()),
+        Stat::Found(_) => Err(BlinkError::transport(format!(
+            "rename {from} -> {to}: {to} already exists"
+        ))),
+        Stat::Unreadable => Err(BlinkError::transport(format!(
+            "rename {from} -> {to}: {to} may already exist \
+             (the server lists it in a form blink can't read)"
+        ))),
+    }
 }
 
 pub async fn ftp_metadata<T: TokioTlsStream + Send>(
     stream: &mut ImplAsyncFtpStream<T>,
     remote_path: &str,
 ) -> Result<Option<RemoteEntry>> {
+    Ok(match ftp_stat(stream, remote_path).await? {
+        Stat::Found(entry) => Some(entry),
+        Stat::Absent | Stat::Unreadable => None,
+    })
+}
+
+async fn ftp_stat<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    remote_path: &str,
+) -> Result<Stat> {
     // Guards `parent` too: it is a prefix of `remote_path`.
     check_ftp_path("metadata list", remote_path)?;
     let (parent, basename) = match remote_path.rsplit_once('/') {
@@ -1216,12 +1513,13 @@ pub async fn ftp_metadata<T: TokioTlsStream + Send>(
     // connection drops were being misreported as "the file disappeared".
     let lines = match list_all(stream, "metadata list", &parent).await {
         Ok(l) => l,
-        Err(BlinkError::NotFound(_)) => return Ok(None),
+        Err(BlinkError::NotFound(_)) => return Ok(Stat::Absent),
         Err(e) => return Err(e),
     };
     let mut found = None;
     let mut considered = 0usize;
     let mut skipped = 0usize;
+    let mut unreadable = false;
     for line in lines {
         if line.starts_with("total ") {
             continue;
@@ -1232,6 +1530,7 @@ pub async fn ftp_metadata<T: TokioTlsStream + Send>(
             Ok(f) => f,
             Err(_) => {
                 skipped += 1;
+                unreadable |= could_be_the_line_for(&line, &basename);
                 continue;
             }
         };
@@ -1269,7 +1568,11 @@ pub async fn ftp_metadata<T: TokioTlsStream + Send>(
             "skipped unparsable listing lines",
         );
     }
-    Ok(found)
+    Ok(match found {
+        Some(entry) => Stat::Found(entry),
+        None if unreadable => Stat::Unreadable,
+        None => Stat::Absent,
+    })
 }
 
 pub async fn ftp_read_to_bytes<T: TokioTlsStream + Send + 'static>(
@@ -1316,7 +1619,7 @@ pub async fn ftp_read_to_bytes<T: TokioTlsStream + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::check_ftp_path;
+    use super::{check_ftp_path, could_be_the_line_for, parse_mdtm, parse_size};
 
     #[test]
     fn an_ordinary_path_is_allowed() {
@@ -1366,6 +1669,34 @@ mod tests {
         assert!(!err.contains('\n'), "LF reached the message: {err:?}");
         assert!(!err.contains('\x1b'), "ESC reached the message: {err:?}");
     }
+
+    #[test]
+    fn a_size_reply_is_read_as_its_last_field() {
+        assert_eq!(parse_size("213 1024"), Some(1024));
+        assert_eq!(parse_size("213 1024  \r\n"), Some(1024));
+        // The code alone is not a size of 213 bytes.
+        assert_eq!(parse_size("213"), None);
+        assert_eq!(parse_size("213 plenty"), None);
+    }
+
+    #[test]
+    fn an_mdtm_reply_is_read_as_utc_with_or_without_a_fraction() {
+        assert_eq!(parse_mdtm("213 20260101120000"), Some(1_767_268_800));
+        assert_eq!(parse_mdtm("213 20260101120000.250"), Some(1_767_268_800));
+        assert_eq!(parse_mdtm("213 20261301120000"), None, "month 13");
+        assert_eq!(parse_mdtm("213 yesterday"), None);
+    }
+
+    #[test]
+    fn an_unparsable_line_is_matched_to_a_name_only_as_a_whole_word() {
+        let line = "-rw-r--r--+ 1 owner my group 1 Nov 01 12:00 b.txt";
+        assert!(could_be_the_line_for(line, "b.txt"));
+        assert!(!could_be_the_line_for(line, "txt"));
+        assert!(!could_be_the_line_for(line, "a.txt"));
+        // A link is listed with what it points at after its name.
+        let link = "lrwxrwxrwx+ 1 owner my group 1 Nov 01 12:00 b.txt -> /elsewhere";
+        assert!(could_be_the_line_for(link, "b.txt"));
+    }
 }
 
 /// FTP integration tests against an in-process FTP server. No external
@@ -1414,7 +1745,9 @@ pub(crate) mod integration {
     /// `reset_data_after`, `stall_next_retr` and `drop_on_next_retr` by
     /// RETR, as are `trickle` and `stall_next_data_after`, `report_size` by
     /// SIZE, `ignore_rest` by REST, `refuse_rnto_onto_existing` and
-    /// `refuse_part_rnto` by RNTO, and
+    /// `refuse_part_rnto` by RNTO, as is `slow_rnto`, `extra_list_lines`,
+    /// `unending_list_line` and `trickle_list` by LIST, `stall_dele` by
+    /// DELE, `garbled_size` and `garbled_mdtm` by SIZE and MDTM, and
     /// `oversized_greeting` before any command.
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
@@ -1511,6 +1844,24 @@ pub(crate) mod integration {
         /// While set to `n`, the `n`th connection and every later one is
         /// accepted and then never greeted.
         pub silent_from_connect: Arc<std::sync::Mutex<Option<usize>>>,
+        /// Lines added, verbatim, to every LIST body: entries in a format
+        /// `listing_for` doesn't produce.
+        pub extra_list_lines: Vec<String>,
+        /// Never answer DELE.
+        pub stall_dele: bool,
+        /// Answer SIZE with a `213` that carries no number.
+        pub garbled_size: bool,
+        /// Answer MDTM with a `213` that carries no time.
+        pub garbled_mdtm: bool,
+        /// Answer LIST with this many bytes and no line end among them. Not
+        /// endless, for the reason `oversized_greeting` isn't.
+        pub unending_list_line: Option<usize>,
+        /// Send a LIST body in chunks of this many bytes with this pause
+        /// between them, as `trickle` does a RETR's.
+        pub trickle_list: Option<(usize, std::time::Duration)>,
+        /// Wait this long before answering an RNTO, so a test can act
+        /// between two steps of a sequence of renames.
+        pub slow_rnto: Option<std::time::Duration>,
     }
 
     /// Length of the `oversized_greeting` fault's greeting: 32 times the
@@ -1776,14 +2127,37 @@ pub(crate) mod integration {
                             ));
                         }
                     }
+                    for line in &faults.extra_list_lines {
+                        body.push_str(&format!("{line}\r\n"));
+                    }
+                    if let Some(len) = faults.unending_list_line {
+                        body = "a".repeat(len);
+                    }
                     w.write_all(b"150 here comes the listing\r\n").await?;
                     let (mut data, _) = data_listener.accept().await?;
                     if faults.abrupt_close {
                         return Ok(());
                     }
-                    data.write_all(body.as_bytes()).await?;
-                    data.shutdown().await?;
+                    // As in RETR: a client that stops reading gets `426`,
+                    // and the control connection goes on.
+                    let sent: std::io::Result<()> = async {
+                        let (step, pause) = faults
+                            .trickle_list
+                            .unwrap_or((DATA_SLICE, Default::default()));
+                        for chunk in body.as_bytes().chunks(step) {
+                            data.write_all(chunk).await?;
+                            if !pause.is_zero() {
+                                tokio::time::sleep(pause).await;
+                            }
+                        }
+                        data.shutdown().await
+                    }
+                    .await;
                     drop(data);
+                    if sent.is_err() {
+                        w.write_all(b"426 transfer aborted\r\n").await?;
+                        continue;
+                    }
                     w.write_all(b"226 transfer complete\r\n").await?;
                 }
                 "REST" if faults.refuse_rest => {
@@ -1794,6 +2168,9 @@ pub(crate) mod integration {
                         rest = arg.trim().parse().unwrap_or(0);
                     }
                     w.write_all(b"350 restart position accepted\r\n").await?;
+                }
+                "MDTM" if faults.garbled_mdtm => {
+                    w.write_all(b"213 yesterday\r\n").await?;
                 }
                 "MDTM" => {
                     let files = store.lock().await;
@@ -1806,6 +2183,9 @@ pub(crate) mod integration {
                     }
                 }
                 "SIZE" if faults.stall_size => {}
+                "SIZE" if faults.garbled_size => {
+                    w.write_all(b"213 plenty\r\n").await?;
+                }
                 "SIZE" => {
                     let files = store.lock().await;
                     match files.get(&arg) {
@@ -1938,7 +2318,11 @@ pub(crate) mod integration {
                 {
                     return Ok(());
                 }
+                "DELE" if faults.stall_dele => {}
                 "RNTO" => {
+                    if let Some(pause) = faults.slow_rnto {
+                        tokio::time::sleep(pause).await;
+                    }
                     let mut files = store.lock().await;
                     // No server renames onto a folder.
                     let onto_folder = files.contains_key(&format!("{arg}/"));
@@ -4444,6 +4828,345 @@ pub(crate) mod integration {
         );
 
         assert_recovers_on_a_fresh_login(&mut transport, &connects, &log).await;
+    }
+
+    /// A line the parsers reject, for a file named `name`: a group with a
+    /// space in it, which shifts every later column.
+    fn unreadable_line_for(name: &str) -> String {
+        format!("-rw-r--r-- 1 owner my group {:>12} Nov 01 12:00 {name}", 1)
+    }
+
+    async fn renaming_beside_an_unreadable_line(name: &str) -> (Store, Log, FtpTransport) {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/a.txt".to_string(), b"a".to_vec());
+        let faults = Faults {
+            extra_list_lines: vec![unreadable_line_for(name)],
+            ..Faults::default()
+        };
+        let (port, _c, log) = start_server(Arc::clone(&store), faults).await;
+        let transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        (store, log, transport)
+    }
+
+    /// "No line parsed with that name" is not "nothing by that name": the
+    /// target's own line may be one the parser skipped. The rename used to
+    /// take it for absent and go ahead, and RNTO replaced the file.
+    #[tokio::test]
+    async fn a_plain_rename_stops_when_the_targets_listing_line_cant_be_read() {
+        let (store, log, mut transport) = renaming_beside_an_unreadable_line("b.txt").await;
+
+        let err = transport.rename("/a.txt", "/b.txt").await.unwrap_err();
+
+        assert!(
+            matches!(err, crate::error::BlinkError::Transport(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("/b.txt"), "{err}");
+        assert!(store.lock().await.contains_key("/a.txt"));
+        let issued = log.lock().await.clone();
+        assert!(!issued.iter().any(|c| c.starts_with("RNFR")), "{issued:?}");
+    }
+
+    /// Only a line that could be the target's stops the rename: one such
+    /// line elsewhere in the folder must not make every rename in it fail.
+    #[tokio::test]
+    async fn an_unreadable_listing_line_for_another_name_does_not_stop_a_rename() {
+        // `ab.txt` ends with the target's name without being it.
+        let (store, _log, mut transport) = renaming_beside_an_unreadable_line("ab.txt").await;
+
+        transport.rename("/a.txt", "/b.txt").await.unwrap();
+
+        let files = store.lock().await;
+        assert!(!files.contains_key("/a.txt"));
+        assert_eq!(files.get("/b.txt").map(Vec::as_slice), Some(&b"a"[..]));
+    }
+
+    /// The check before MKD is a LIST. When that timed out, its error was
+    /// dropped and MKD went down the same connection, where the LIST's late
+    /// reply was then read as the answer to something else.
+    #[tokio::test]
+    async fn a_listing_lost_before_mkdir_sends_no_mkd() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let faults = Faults {
+            stall_list: true,
+            ..Faults::default()
+        };
+        let (port, _c, log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let err = with_timeout(transport.mkdir("/new"), "mkdir")
+            .await
+            .expect_err("LIST never answers");
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        assert!(
+            matches!(err, crate::error::BlinkError::Disconnected(_)),
+            "{err:?}"
+        );
+        let issued = log.lock().await.clone();
+        assert!(!issued.iter().any(|c| c.starts_with("MKD")), "{issued:?}");
+    }
+
+    /// An upload onto `/up.bin`, holding `old`, with what the server ends
+    /// up holding left for the test to read.
+    async fn replacing_up_bin(
+        tag: &str,
+        faults: Faults,
+    ) -> (
+        std::path::PathBuf,
+        Store,
+        Arc<AtomicUsize>,
+        Log,
+        FtpTransport,
+    ) {
+        let dir = tempdir_for_test(tag);
+        let local = dir.join("up.bin");
+        std::fs::write(&local, b"new").unwrap();
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/up.bin".to_string(), b"old".to_vec());
+        let (port, connects, log) = start_server(Arc::clone(&store), faults).await;
+        let transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        (local, store, connects, log, transport)
+    }
+
+    /// The upload is in place by the time the old file's copy is deleted,
+    /// so a DELE that never answers doesn't fail it. But the connection now
+    /// has a command outstanding: it used to go back into use as it was.
+    #[tokio::test]
+    async fn an_aside_delete_that_never_answers_lands_the_upload_and_drops_the_connection() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            stall_dele: true,
+            ..Faults::default()
+        };
+        let (local, store, connects, _log, mut transport) =
+            replacing_up_bin("aside-dele-stall", faults).await;
+
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let uploaded = with_timeout(transport.upload(&local, "/up.bin", None), "upload").await;
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        uploaded.expect("the upload did land");
+        assert_eq!(
+            store.lock().await.get("/up.bin").map(Vec::as_slice),
+            Some(&b"new"[..])
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        transport.list("/").await.expect("list on a new connection");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "the connection with an unanswered DELE is not used again"
+        );
+    }
+
+    /// With the listing unreadable, a refused DELE of what was moved aside
+    /// means a folder, and both renames are undone. A lost connection is
+    /// not a refusal: the undo used to be sent down the dead connection,
+    /// and the upload, in place all along, was reported as failed.
+    #[tokio::test]
+    async fn a_connection_lost_removing_the_aside_file_still_lands_the_upload() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            deny_list: true,
+            drop_on_dele: true,
+            ..Faults::default()
+        };
+        let (local, store, _connects, log, mut transport) =
+            replacing_up_bin("aside-dele-drop", faults).await;
+
+        let uploaded = with_timeout(transport.upload(&local, "/up.bin", None), "upload").await;
+
+        uploaded.expect("the upload did land");
+        let files = store.lock().await.clone();
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        let aside = crate::transport::remote_aside_path("/up.bin");
+        assert_eq!(files.get(&aside).map(Vec::as_slice), Some(&b"old"[..]));
+        let issued = log.lock().await.clone();
+        let dele = issued.iter().position(|c| c.starts_with("DELE")).unwrap();
+        assert_eq!(
+            issued.len(),
+            dele + 1,
+            "nothing follows the DELE: {issued:?}"
+        );
+    }
+
+    /// Cancelling aborts the worker's task. Between moving the old file
+    /// aside and renaming the upload into place, that left nothing under
+    /// the name at all, with no word of where the old file had gone.
+    #[tokio::test]
+    async fn a_cancelled_upload_finishes_replacing_the_file() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            slow_rnto: Some(std::time::Duration::from_millis(150)),
+            ..Faults::default()
+        };
+        let (local, store, _connects, log, mut transport) =
+            replacing_up_bin("cancel-replace", faults).await;
+        let aside = crate::transport::remote_aside_path("/up.bin");
+
+        let upload = tokio::spawn(async move { transport.upload(&local, "/up.bin", None).await });
+        // The server has the rename that moves the old file aside, and has
+        // not answered it yet.
+        let moving_aside = format!("RNTO {aside}");
+        with_timeout(
+            async {
+                while !log.lock().await.contains(&moving_aside) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+            "the old file to be moved aside",
+        )
+        .await;
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+
+        with_timeout(
+            async {
+                loop {
+                    {
+                        let files = store.lock().await;
+                        if files.get("/up.bin").map(Vec::as_slice) == Some(&b"new"[..])
+                            && !files.contains_key(&aside)
+                        {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            },
+            "the replace to run to its end",
+        )
+        .await;
+    }
+
+    /// A listing was read whole into memory whatever its size, so a server
+    /// could send one without end. Past the limit it fails, and as with an
+    /// oversized preview the connection is still good afterwards.
+    #[tokio::test]
+    async fn a_listing_past_the_size_limit_fails_and_the_connection_survives() {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        let faults = Faults {
+            unending_list_line: Some(1024 * 1024),
+            ..Faults::default()
+        };
+        let (port, connects, log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        super::LISTING_LIMIT.set(64 * 1024);
+        let err = with_timeout(transport.list("/"), "list")
+            .await
+            .expect_err("the listing is over the limit");
+        super::LISTING_LIMIT.set(super::MAX_LISTING_BYTES);
+
+        assert!(
+            matches!(err, crate::error::BlinkError::Transport(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("listing is larger than"), "{err}");
+        let issued = log.lock().await.clone();
+        assert_eq!(
+            issued.iter().filter(|c| c.starts_with("LIST")).count(),
+            1,
+            "an oversized listing is not asked for again: {issued:?}"
+        );
+        // Answered in step, on the same connection.
+        let missing = transport.delete_file("/nope").await.unwrap_err();
+        assert!(
+            matches!(missing, crate::error::BlinkError::NotFound(_)),
+            "{missing:?}"
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// The deadline used to cover the whole listing, so a large folder
+    /// over a slow link failed however steadily it arrived. Now only
+    /// silence counts, as for a preview: this one takes three times the
+    /// (shortened) deadline.
+    #[tokio::test]
+    async fn a_slow_listing_that_keeps_arriving_succeeds() {
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(400));
+        let store = wide_store(100).await;
+        let faults = Faults {
+            trickle_list: Some((512, std::time::Duration::from_millis(100))),
+            ..Faults::default()
+        };
+        let (port, _c, _log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let listing = with_timeout(transport.list("/wide"), "slow listing")
+            .await
+            .expect("steady data must not time out");
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        assert_eq!(listing.entries.len(), 100);
+        assert!(
+            started.elapsed() > std::time::Duration::from_millis(1000),
+            "the listing really did outlast the deadline",
+        );
+    }
+
+    async fn downloading_ten_bytes(tag: &str, faults: Faults) -> (Arc<AtomicUsize>, FtpTransport) {
+        let store: Store = Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .await
+            .insert("/f.bin".to_string(), b"0123456789".to_vec());
+        let (port, connects, _log) = start_server(Arc::clone(&store), faults).await;
+        let mut transport = FtpTransport::connect(&test_session(port), Some("pw"))
+            .await
+            .unwrap();
+        let dir = tempdir_for_test(tag);
+        let local = dir.join("f.bin");
+
+        let downloaded = transport.download("/f.bin", &local, None).await;
+
+        downloaded.expect("a size or time the server won't give is just unknown");
+        assert_eq!(std::fs::read(&local).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
+        (connects, transport)
+    }
+
+    /// A `213` whose text isn't a number was read to its end like any
+    /// other reply, so nothing is out of step. It used to count as a lost
+    /// connection, and the file could not be downloaded from that server.
+    #[tokio::test]
+    async fn a_size_reply_without_a_number_leaves_the_size_unknown() {
+        let faults = Faults {
+            garbled_size: true,
+            ..Faults::default()
+        };
+        let (connects, mut transport) = downloading_ten_bytes("garbled-size", faults).await;
+
+        transport.list("/").await.unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "and no reconnect");
+    }
+
+    #[tokio::test]
+    async fn an_mdtm_reply_without_a_time_leaves_the_time_unknown() {
+        let faults = Faults {
+            garbled_mdtm: true,
+            ..Faults::default()
+        };
+        downloading_ten_bytes("garbled-mdtm", faults).await;
     }
 
     /// `227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)` -> port.
