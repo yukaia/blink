@@ -724,6 +724,9 @@ pub struct ImageRender {
     pub done: Option<(ImageArea, Vec<u8>)>,
     /// The area a render is running for, if one is. At most one runs.
     pub in_flight: Option<ImageArea>,
+    /// Gone when the viewer is: a render still waiting its turn holds a
+    /// `Weak` of this, and is not run for a viewer since closed.
+    pub alive: std::sync::Arc<()>,
 }
 
 #[derive(Debug)]

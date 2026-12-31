@@ -385,11 +385,14 @@ pub(crate) async fn write_part_meta(
     let path = part_meta_path(local_path);
     let _ = tokio::fs::remove_file(&path).await;
     let written = async {
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // It names the account, the server and the remote path, and sits in
+        // the download folder, which other users may be able to read. The
+        // partial beside it keeps the umask's mode: it becomes the file.
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&path).await?;
         tokio::io::AsyncWriteExt::write_all(&mut f, &raw).await?;
         // A tokio `File` hands each write to a blocking thread and returns;
         // without this the write could still be in flight when the file is
@@ -2170,6 +2173,24 @@ mod tests {
             let offset = resume_offset(&local, "/r/foo", stamp(), "origin").await;
 
             assert_eq!(offset.unwrap(), 4);
+        }
+
+        /// The sidecar names the server, the account and the remote path.
+        /// In a download folder others can read, the umask's default mode
+        /// showed them all three.
+        #[tokio::test]
+        async fn the_sidecar_is_readable_by_the_user_alone() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = crate::paths::test_home();
+            let local = home.path().join("foo");
+
+            write_part_meta(&local, "/r/foo", stamp(), "alice@example.org:22").await;
+
+            let mode = std::fs::metadata(part_meta_path(&local))
+                .expect("the sidecar was written")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
 
         /// Appending to a partial with a second name changes the file under

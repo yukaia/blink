@@ -136,22 +136,31 @@ pub enum EnqueueError {
 /// A download's destination is its local path; an upload's is its remote
 /// path. A mkdir has none: creating a directory twice is harmless.
 ///
-/// Local paths fold case where the filesystem does (Windows, and macOS by
-/// default), so `README` and `readme` from one server directory count as
-/// one destination there. On macOS they also fold Unicode normalization:
-/// APFS treats the composed and decomposed spellings of `café` as one name,
+/// Local paths fold case where the folder they are in does, so `README`
+/// and `readme` from one server directory count as one destination there.
+/// The folder is asked ([`probe_folds_case`], once per folder), not
+/// assumed from the OS: on Linux the download folder may be a vfat stick or
+/// a CIFS share, and the two files used to pass as two destinations, both
+/// run, and one overwrite the other with both reported complete. Where the
+/// folder can't be asked, the OS's usual answer stands: folding on Windows
+/// and macOS. On macOS local paths also fold Unicode normalization: APFS
+/// treats the composed and decomposed spellings of `café` as one name,
 /// which a Linux server keeps as two files. Remote paths never fold:
 /// whether the server's filesystem does is unknowable from here.
+///
+/// May touch the disk for a download, so not for calling under a lock the
+/// renderer takes.
 pub(crate) fn destination_key(
     direction: Direction,
     remote_path: &str,
     local_path: &Path,
 ) -> Option<(Direction, String)> {
     match direction {
-        Direction::Download => Some((
-            direction,
-            local_destination_key(local_path, LocalNames::HERE),
-        )),
+        Direction::Download => {
+            let folder = local_path.parent().unwrap_or(Path::new(""));
+            let names = LocalNames::decided(folds_case(folder));
+            Some((direction, local_destination_key(local_path, names)))
+        }
         Direction::Upload => Some((direction, remote_path.to_string())),
         Direction::CreateDir => None,
     }
@@ -171,6 +180,118 @@ impl LocalNames {
         fold_case: cfg!(any(windows, target_os = "macos")),
         fold_normalization: cfg!(target_os = "macos"),
     };
+}
+
+impl LocalNames {
+    /// The rules for a folder whose probe answered `folds_case`: see
+    /// [`probe_folds_case`]. With no answer, the OS's usual ones.
+    ///
+    /// Normalization stays the OS default either way. The probe would need
+    /// a second file, with a name outside ASCII that some volumes refuse,
+    /// to settle it.
+    fn decided(folds_case: Option<bool>) -> Self {
+        Self {
+            fold_case: folds_case.unwrap_or(Self::HERE.fold_case),
+            ..Self::HERE
+        }
+    }
+}
+
+/// Folders [`CaseFolding`] remembers before it starts over. A bound on
+/// memory, far past what a session downloads into; forgetting only costs
+/// probes.
+const MAX_KNOWN_FOLDERS: usize = 16_384;
+
+/// Which local folders fold case, as [`probe_folds_case`] found, so each is
+/// probed once however many files go into it.
+#[derive(Default)]
+struct CaseFolding {
+    known: HashMap<PathBuf, bool>,
+}
+
+impl CaseFolding {
+    /// Whether names in `folder` fold case; `None` when that can't be
+    /// found out. `probe` is [`probe_folds_case`], or a test's stand-in.
+    ///
+    /// A folder that doesn't exist yet takes the answer of the nearest one
+    /// above it that does: a folder download checks its whole plan before
+    /// it makes any of its subfolders, and a new folder behaves as the one
+    /// it is made in. Any other failure is no answer, and is not
+    /// remembered: a folder that can't be written is one the download fails
+    /// in too, and may be writable by the next try.
+    fn of(
+        &mut self,
+        folder: &Path,
+        probe: &dyn Fn(&Path) -> std::io::Result<bool>,
+    ) -> Option<bool> {
+        if let Some(folds) = self.known.get(folder) {
+            return Some(*folds);
+        }
+        let folds = match probe(folder) {
+            Ok(folds) => folds,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.of(folder.parent()?, probe)?
+            }
+            Err(_) => return None,
+        };
+        if self.known.len() >= MAX_KNOWN_FOLDERS {
+            self.known.clear();
+        }
+        self.known.insert(folder.to_path_buf(), folds);
+        Some(folds)
+    }
+}
+
+static CASE_FOLDING: std::sync::LazyLock<Mutex<CaseFolding>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether names in `folder` fold case, probing it the first time.
+fn folds_case(folder: &Path) -> Option<bool> {
+    CASE_FOLDING.lock().of(folder, &probe_folds_case)
+}
+
+/// Ask the filesystem whether names in `folder` fold case, by making a file
+/// there and looking for it under its name in the other case. The file is
+/// empty, private to the user, and removed before this returns.
+///
+/// What the OS usually does is not an answer: a Linux download folder may
+/// be vfat, exfat, NTFS, a CIFS share or an ext4 directory with casefold
+/// set, and a macOS volume may be case-sensitive.
+///
+/// Fails, making nothing, where the folder doesn't exist or can't be
+/// written. `create_new` neither follows a link planted under the name nor
+/// touches a file already there.
+fn probe_folds_case(folder: &Path) -> std::io::Result<bool> {
+    static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Unique to this probe, so a file found under the other spelling is
+    // this one and not a stranger's. The clock covers a file an earlier
+    // run with this process id was killed before removing.
+    let unique = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos()),
+    );
+    let made = folder.join(format!(".blink-case-probe-{unique}"));
+    let other_case = folder.join(format!(".BLINK-CASE-PROBE-{unique}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    drop(opts.open(&made)?);
+    let seen = std::fs::symlink_metadata(&other_case);
+    let _ = std::fs::remove_file(&made);
+    match seen {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The local half of [`destination_key`], with the filesystem's rules
@@ -221,7 +342,13 @@ struct Inner {
     /// Kept in step with job states so an enqueue checks in O(1): a batch
     /// can be [`MAX_QUEUED_JOBS`] long, and scanning `jobs` per enqueue
     /// would make queuing it quadratic.
-    in_flight: HashSet<(Direction, String)>,
+    in_flight: HashSet<Arc<(Direction, String)>>,
+    /// The destination each Pending or Active job was queued under, by job
+    /// id, for giving it back when the job ends. Not worked out again
+    /// then: a download's key depends on what its folder answered when it
+    /// was probed (see [`CaseFolding`]), which could differ by the time
+    /// the job ends, and would mean a disk probe under this lock.
+    destinations: HashMap<u64, Arc<(Direction, String)>>,
     parallelism: u8,
     /// Pending jobs accepted before [`EnqueueError::QueueFull`]:
     /// [`MAX_QUEUED_JOBS`], except in tests of what happens past it.
@@ -233,7 +360,7 @@ struct Inner {
     unfinished_dirs: HashMap<String, std::collections::BTreeSet<u64>>,
     /// Abort handles for currently-running worker tasks, keyed by job id.
     /// Populated by [`TransferManager::register_active`] (called from the
-    /// dispatcher), removed on completion or cancellation.
+    /// dispatcher), removed by [`TransferManager::finish`] or a cancel.
     active: HashMap<u64, AbortHandle>,
     /// Jobs the last [`TransferManager::take_next_pending`] looked at.
     #[cfg(test)]
@@ -290,15 +417,14 @@ impl Inner {
         let ends = state.is_final();
         j.state = state;
         let (id, direction) = (j.id, j.direction);
-        let key = destination_key(direction, &j.remote_path, &j.local_path);
         let dir = dir_key(&j.remote_path).to_string();
         if was_pending {
             self.pending.remove(&id);
         }
         if was_live && ends {
             // The job has stopped writing its destination; another may.
-            if let Some(key) = key {
-                self.in_flight.remove(&key);
+            if let Some(key) = self.destinations.remove(&id) {
+                self.in_flight.remove(&*key);
             }
             // The folder is made, or failed to be: what waited on it may go.
             if direction == Direction::CreateDir
@@ -310,6 +436,19 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// [`Self::set_state`] for the job at `idx`, returning the job as it
+    /// then stands, for its event. The clone is taken before old finished
+    /// jobs are dropped, which may include this one.
+    fn transition(&mut self, idx: usize, state: TransferState) -> TransferJob {
+        let ends = state.is_final();
+        self.set_state(idx, state);
+        let job = self.jobs[idx].clone();
+        if ends {
+            self.drop_old_finished();
+        }
+        job
     }
 
     /// Drop finished jobs from the front past [`RETAINED_JOBS`]. Stops at
@@ -356,6 +495,7 @@ impl TransferManager {
             first_id: 1,
             pending: std::collections::BTreeSet::new(),
             in_flight: HashSet::new(),
+            destinations: HashMap::new(),
             parallelism,
             cap,
             paused: false,
@@ -507,23 +647,27 @@ impl TransferManager {
         local_path: PathBuf,
         batch_id: Option<u64>,
     ) -> Result<u64, EnqueueError> {
+        // Before the lock, which the renderer takes every frame: a
+        // download's key may probe its folder on disk.
+        let key = destination_key(direction, &remote_path, &local_path);
         let mut inner = self.inner.lock();
         // Cap the number of pending jobs so a large server directory listing
         // cannot grow the queue without bound and exhaust memory.
         if inner.pending.len() >= inner.cap {
             return Err(EnqueueError::QueueFull);
         }
-        let key = destination_key(direction, &remote_path, &local_path);
         if let Some(key) = &key
             && inner.in_flight.contains(key)
         {
             return Err(EnqueueError::Duplicate);
         }
-        if let Some(key) = key {
-            inner.in_flight.insert(key);
-        }
         let id = inner.next_id;
         inner.next_id += 1;
+        if let Some(key) = key {
+            let key = Arc::new(key);
+            inner.in_flight.insert(Arc::clone(&key));
+            inner.destinations.insert(id, key);
+        }
         if direction == Direction::CreateDir {
             inner
                 .unfinished_dirs
@@ -557,24 +701,53 @@ impl TransferManager {
         self.inner.lock().in_flight.contains(key)
     }
 
-    /// Mark a job's state. Used by the dispatcher when a job ends.
+    /// Set a job's state and report it, whatever its worker is doing. For
+    /// tests: a worker ends its own job through [`Self::finish`].
     ///
     /// An id the manager doesn't hold is ignored: there is no job to change
     /// or report.
+    #[cfg(test)]
     pub fn mark(&self, id: u64, state: TransferState) {
         let job = {
             let mut inner = self.inner.lock();
             let Some(idx) = inner.index_of(id) else {
                 return;
             };
-            let ends = state.is_final();
-            inner.set_state(idx, state.clone());
-            let job = inner.jobs[idx].clone();
-            if ends {
-                inner.drop_old_finished();
-            }
-            job
+            inner.transition(idx, state.clone())
         };
+        self.report(job, state);
+    }
+
+    /// End a job whose worker has stopped: the job takes `state`, which is
+    /// reported. Returns `false`, changing and reporting nothing, when a
+    /// cancel got there first; the job is Cancelled and stays so.
+    ///
+    /// Giving up the worker's handle and setting the state happen under one
+    /// hold of the lock. They used to be two calls, and a cancel between
+    /// them found the job Active with no worker, marked it Cancelled and
+    /// reported that; the worker's own mark then replaced the state and
+    /// reported again. A job has one final state and one event for it.
+    pub fn finish(&self, id: u64, state: TransferState) -> bool {
+        debug_assert!(state.is_final());
+        let job = {
+            let mut inner = self.inner.lock();
+            if inner.active.remove(&id).is_none() {
+                return false;
+            }
+            // A registered job is Active, and only finished jobs are
+            // dropped, so it is still held.
+            let Some(idx) = inner.index_of(id) else {
+                return false;
+            };
+            inner.transition(idx, state.clone())
+        };
+        self.report(job, state);
+        true
+    }
+
+    /// Send the event for `job` having moved to `state`, and wake the
+    /// dispatcher when that ended it.
+    fn report(&self, job: TransferJob, state: TransferState) {
         match state {
             TransferState::Active => {
                 let _ = self.events.send(TransferEvent::Started(job));
@@ -789,13 +962,6 @@ impl TransferManager {
             drop(inner);
             handle.abort();
         }
-    }
-
-    /// Remove a worker's entry from the active map. Returns `true` if the
-    /// entry was present (the natural-completion path), `false` if the entry
-    /// had already been removed by [`Self::cancel`] (cancellation won the race).
-    pub fn deregister_active(&self, id: u64) -> bool {
-        self.inner.lock().active.remove(&id).is_some()
     }
 
     /// Cancel a transfer by id, running or queued. A running one's worker is
@@ -1371,7 +1537,88 @@ mod tests {
         let worker = tokio::spawn(std::future::pending::<()>());
         m.register_active(id, worker.abort_handle());
         assert!(worker.await.unwrap_err().is_cancelled());
-        assert!(!m.deregister_active(id), "nothing is left registered");
+        assert!(
+            !m.finish(id, TransferState::Complete),
+            "nothing is left registered",
+        );
+    }
+
+    /// A job with its worker running, as the dispatcher leaves it.
+    fn running_job() -> (TransferManager, mpsc::UnboundedReceiver<TransferEvent>, u64) {
+        let (m, rx) = TransferManager::new(1);
+        let id = m.enqueue_mkdir("/a".into()).unwrap();
+        m.take_next_pending();
+        let worker = tokio::spawn(std::future::pending::<()>());
+        m.register_active(id, worker.abort_handle());
+        (m, rx, id)
+    }
+
+    /// How each job that ended was reported, in order.
+    fn endings(rx: &mut mpsc::UnboundedReceiver<TransferEvent>) -> Vec<&'static str> {
+        let mut seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TransferEvent::Complete(_) => seen.push("complete"),
+                TransferEvent::Failed { .. } => seen.push("failed"),
+                TransferEvent::Cancelled(_) => seen.push("cancelled"),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// A worker used to end its job in two steps, each under its own hold
+    /// of the lock: take its handle out, then mark the job. A cancel
+    /// between the two found the job still Active, marked it cancelled and
+    /// said so; the worker then marked it complete and said that too. The
+    /// log read "cancelled" then "complete", and the checkpoint recorded a
+    /// cancel for a file that had arrived. [`TransferManager::finish`] is
+    /// both steps under one hold, so a cancel comes wholly before it or
+    /// wholly after. These two tests are those two orders.
+    #[tokio::test]
+    async fn a_cancel_after_a_job_finished_finds_nothing_to_cancel() {
+        let (m, mut rx, id) = running_job();
+
+        assert!(m.finish(id, TransferState::Complete));
+        assert!(!m.cancel(id), "it had already finished");
+
+        assert_eq!(m.job(id).unwrap().state, TransferState::Complete);
+        assert_eq!(endings(&mut rx), ["complete"]);
+    }
+
+    #[tokio::test]
+    async fn a_job_cancelled_before_it_finished_stays_cancelled() {
+        let (m, mut rx, id) = running_job();
+
+        assert!(m.cancel(id));
+        assert!(
+            !m.finish(id, TransferState::Complete),
+            "the worker's result came too late to count",
+        );
+
+        assert_eq!(m.job(id).unwrap().state, TransferState::Cancelled);
+        assert_eq!(endings(&mut rx), ["cancelled"]);
+    }
+
+    /// A finished job frees its destination and reports its failure, as a
+    /// marked one did.
+    #[tokio::test]
+    async fn finishing_a_job_frees_its_destination_and_reports_the_error() {
+        let (m, mut rx) = TransferManager::new(1);
+        let id = m.enqueue_download("/a".into(), "/tmp/x".into()).unwrap();
+        m.take_next_pending();
+        let worker = tokio::spawn(std::future::pending::<()>());
+        m.register_active(id, worker.abort_handle());
+
+        assert!(m.finish(id, TransferState::Failed("no such file".into())));
+
+        m.enqueue_download("/a".into(), "/tmp/x".into())
+            .expect("the destination is free again");
+        let failure = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|ev| match ev {
+            TransferEvent::Failed { error, .. } => Some(error),
+            _ => None,
+        });
+        assert_eq!(failure.as_deref(), Some("no such file"));
     }
 
     /// Each cancelled job is reported once. A job that the dispatcher
@@ -1574,6 +1821,275 @@ mod tests {
             local_destination_key(composed, LINUX),
             local_destination_key(decomposed, LINUX),
         );
+    }
+
+    // -- which local folders fold case -----------------------------------
+    //
+    // Case folding was decided by the OS blink was built for: never on
+    // Linux. But a Linux download folder can be vfat, exfat, NTFS, a CIFS
+    // share or an ext4 directory with casefold set. `README` and `readme`
+    // from one server folder then passed as two destinations, both ran,
+    // the second rename landed on the first's file, both reported
+    // complete, and one file was gone. The folder itself is now asked.
+
+    #[test]
+    fn a_folders_own_answer_decides_case_folding_over_the_os_default() {
+        let upper = Path::new("/mnt/usb/README");
+        let lower = Path::new("/mnt/usb/readme");
+        let folding = LocalNames::decided(Some(true));
+        assert_eq!(
+            local_destination_key(upper, folding),
+            local_destination_key(lower, folding),
+            "one file under both names, whatever the OS",
+        );
+        let exact = LocalNames::decided(Some(false));
+        assert_ne!(
+            local_destination_key(upper, exact),
+            local_destination_key(lower, exact),
+            "a case-sensitive volume holds both, on macOS and Windows too",
+        );
+    }
+
+    #[test]
+    fn a_folder_with_no_answer_gets_the_os_default() {
+        let names = LocalNames::decided(None);
+        assert_eq!(names.fold_case, LocalNames::HERE.fold_case);
+    }
+
+    /// The probe decides case only: NTFS and exfat fold case and keep the
+    /// two spellings of `café` apart.
+    #[test]
+    fn a_folders_answer_about_case_leaves_normalization_to_the_os_default() {
+        for answer in [Some(true), Some(false), None] {
+            assert_eq!(
+                LocalNames::decided(answer).fold_normalization,
+                LocalNames::HERE.fold_normalization,
+            );
+        }
+    }
+
+    /// A probe that answers from a table and counts how often it was asked.
+    struct FakeFolders {
+        answers: HashMap<&'static str, std::io::ErrorKind>,
+        folding: &'static str,
+        asked: std::cell::RefCell<Vec<PathBuf>>,
+    }
+
+    impl FakeFolders {
+        /// `folding` folds case, every other folder doesn't, and the ones
+        /// in `failing` can't be probed, for the reason given.
+        fn new(folding: &'static str, failing: &[(&'static str, std::io::ErrorKind)]) -> Self {
+            Self {
+                answers: failing.iter().copied().collect(),
+                folding,
+                asked: Default::default(),
+            }
+        }
+
+        fn probe(&self, folder: &Path) -> std::io::Result<bool> {
+            self.asked.borrow_mut().push(folder.to_path_buf());
+            let name = folder.to_str().unwrap();
+            match self.answers.get(name) {
+                Some(kind) => Err((*kind).into()),
+                None => Ok(name == self.folding),
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_is_probed_once_however_many_files_go_into_it() {
+        let folders = FakeFolders::new("/mnt/usb", &[]);
+        let mut known = CaseFolding::default();
+        for _ in 0..3 {
+            assert_eq!(
+                known.of(Path::new("/mnt/usb"), &|f| folders.probe(f)),
+                Some(true)
+            );
+            assert_eq!(
+                known.of(Path::new("/home/u"), &|f| folders.probe(f)),
+                Some(false)
+            );
+        }
+        assert_eq!(folders.asked.borrow().len(), 2);
+    }
+
+    /// A folder download makes its subfolders as it goes, so most of a
+    /// plan's destinations are in folders that don't exist when it is
+    /// checked. A new folder behaves as the one it is made in.
+    #[test]
+    fn a_folder_not_made_yet_takes_the_answer_of_the_nearest_one_that_exists() {
+        use std::io::ErrorKind::NotFound;
+        let folders = FakeFolders::new(
+            "/mnt/usb",
+            &[
+                ("/mnt/usb/new", NotFound),
+                ("/mnt/usb/new/deeper", NotFound),
+            ],
+        );
+        let mut known = CaseFolding::default();
+        assert_eq!(
+            known.of(Path::new("/mnt/usb/new/deeper"), &|f| folders.probe(f)),
+            Some(true)
+        );
+        // The folders passed on the way up are known now too.
+        assert_eq!(
+            known.of(Path::new("/mnt/usb/new"), &|f| folders.probe(f)),
+            Some(true)
+        );
+        assert_eq!(folders.asked.borrow().len(), 3, "{:?}", folders.asked);
+    }
+
+    /// A folder that exists and can't be written says nothing about its
+    /// parent's volume either: it may be another one mounted there. It is
+    /// asked again next time, when it may have been made writable.
+    #[test]
+    fn a_folder_that_cannot_be_written_has_no_answer_and_none_is_remembered() {
+        use std::io::ErrorKind::PermissionDenied;
+        let folders = FakeFolders::new("/mnt", &[("/mnt/ro", PermissionDenied)]);
+        let mut known = CaseFolding::default();
+        assert_eq!(known.of(Path::new("/mnt/ro"), &|f| folders.probe(f)), None);
+        assert_eq!(known.of(Path::new("/mnt/ro"), &|f| folders.probe(f)), None);
+        assert_eq!(
+            *folders.asked.borrow(),
+            [Path::new("/mnt/ro"), Path::new("/mnt/ro")],
+            "the parent is not asked in its place",
+        );
+    }
+
+    #[test]
+    fn a_path_with_no_folder_that_exists_has_no_answer() {
+        use std::io::ErrorKind::NotFound;
+        let folders = FakeFolders::new(
+            "/elsewhere",
+            &[("gone/sub", NotFound), ("gone", NotFound), ("", NotFound)],
+        );
+        let mut known = CaseFolding::default();
+        assert_eq!(known.of(Path::new("gone/sub"), &|f| folders.probe(f)), None);
+        assert_eq!(known.of(Path::new(""), &|f| folders.probe(f)), None);
+    }
+
+    /// The probe on a real folder. A test can't mount a filesystem that
+    /// folds case, so the folding answer is covered with the probe's answer
+    /// passed in, above and below; here it is the true one for the temp
+    /// folder, which on Linux is case-sensitive.
+    #[test]
+    fn the_probe_answers_for_a_real_folder_and_leaves_nothing_in_it() {
+        let home = crate::paths::test_home();
+        let folds = probe_folds_case(home.path()).expect("a writable folder can be probed");
+        #[cfg(target_os = "linux")]
+        assert!(!folds, "the temp folder keeps README and readme apart");
+        let _ = folds;
+        let left: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn the_probe_fails_for_a_folder_that_does_not_exist_without_making_it() {
+        let home = crate::paths::test_home();
+        let missing = home.path().join("not-yet");
+        let err = probe_folds_case(&missing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_fails_for_a_folder_that_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root can write anywhere");
+            return;
+        }
+        let home = crate::paths::test_home();
+        let dir = home.path().join("ro");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = probe_folds_case(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    /// The whole of it, with the folder's answer given: the second spelling
+    /// is refused when queued, and the two are one destination to the check
+    /// that names a batch's colliding files before any is queued.
+    #[test]
+    fn two_spellings_of_a_name_are_one_destination_in_a_folder_that_folds_case() {
+        let home = crate::paths::test_home();
+        assume_folds_case(home.path(), true);
+        let (upper, lower) = (home.path().join("README"), home.path().join("readme"));
+        assert_eq!(
+            destination_key(Direction::Download, "/r/README", &upper),
+            destination_key(Direction::Download, "/r/readme", &lower),
+        );
+
+        let m = manager();
+        m.enqueue_download("/r/README".into(), upper).unwrap();
+        assert_eq!(
+            m.enqueue_download("/r/readme".into(), lower),
+            Err(EnqueueError::Duplicate),
+        );
+    }
+
+    /// Files bound for a subfolder the download has yet to make collide
+    /// too, as do two spellings of that subfolder's own name.
+    #[test]
+    fn spellings_collide_under_a_folding_folder_before_their_subfolder_exists() {
+        let home = crate::paths::test_home();
+        assume_folds_case(home.path(), true);
+        let key = |local: &str| {
+            destination_key(Direction::Download, "/r", &home.path().join(local)).unwrap()
+        };
+        assert_eq!(key("docs/README"), key("docs/readme"));
+        assert_eq!(key("docs/a"), key("Docs/a"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_spellings_of_a_name_both_download_into_a_case_sensitive_folder() {
+        let home = crate::paths::test_home();
+        let m = manager();
+        m.enqueue_download("/r/README".into(), home.path().join("README"))
+            .unwrap();
+        m.enqueue_download("/r/readme".into(), home.path().join("readme"))
+            .expect("the temp folder holds both");
+    }
+
+    /// A job gives back the destination it was queued under, not one worked
+    /// out again when it ends: a folder made meanwhile, or one that became
+    /// writable, could answer differently by then, and the destination
+    /// would have stayed taken for good.
+    #[test]
+    fn a_finished_download_frees_the_destination_it_was_queued_under() {
+        let home = crate::paths::test_home();
+        let local = home.path().join("README");
+        assume_folds_case(home.path(), true);
+        let m = manager();
+        let key = destination_key(Direction::Download, "/r/README", &local).unwrap();
+        let id = m
+            .enqueue_download("/r/README".into(), local.clone())
+            .unwrap();
+
+        assume_folds_case(home.path(), false);
+        m.mark(id, TransferState::Complete);
+
+        assert!(!m.is_in_flight(&key));
+        assume_folds_case(home.path(), true);
+        m.enqueue_download("/r/README".into(), local)
+            .expect("the destination is free again");
+    }
+
+    /// Have every key made from here on take `folder` to fold case, or not.
+    fn assume_folds_case(folder: &Path, folds: bool) {
+        CASE_FOLDING
+            .lock()
+            .known
+            .insert(folder.to_path_buf(), folds);
     }
 
     #[test]
