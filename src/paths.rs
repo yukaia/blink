@@ -348,38 +348,66 @@ fn real_base_dir() -> Result<PathBuf> {
 /// [`take_notices`]: by the TUI on every pass of its event loop, so one
 /// raised mid-session (the first `t` creating `themes/`) shows up at once.
 ///
+/// Each distinct notice is given once per process. The folders are checked
+/// on every path lookup, and one whose mode can't be changed (vfat, exfat,
+/// CIFS, WSL's drvfs) is found open every time: each checkpoint flush
+/// raised the notice again, and the repeats pushed real messages out of
+/// the log.
+///
 /// Per-thread under test, like the test home, so one test draining the
 /// list can't take another's notices.
+struct Notices {
+    /// Raised and not yet taken.
+    pending: Vec<String>,
+    /// Every notice raised so far, taken or not.
+    raised: std::collections::BTreeSet<String>,
+}
+
+impl Notices {
+    const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            raised: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn raise(&mut self, msg: String) {
+        if self.raised.insert(msg.clone()) {
+            self.pending.push(msg);
+        }
+    }
+}
+
 #[cfg(not(test))]
-static NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static NOTICES: std::sync::Mutex<Notices> = std::sync::Mutex::new(Notices::new());
 
 #[cfg(test)]
 thread_local! {
-    static NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NOTICES: std::cell::RefCell<Notices> = const { std::cell::RefCell::new(Notices::new()) };
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn notice(msg: String) {
     #[cfg(not(test))]
     if let Ok(mut n) = NOTICES.lock() {
-        n.push(msg);
+        n.raise(msg);
     }
     #[cfg(test)]
-    NOTICES.with(|n| n.borrow_mut().push(msg));
+    NOTICES.with(|n| n.borrow_mut().raise(msg));
 }
 
-/// Everything [`notice`]d so far, oldest first; clears the list.
+/// Everything [`notice`]d since the last call, oldest first.
 pub fn take_notices() -> Vec<String> {
     #[cfg(not(test))]
     {
         NOTICES
             .lock()
-            .map(|mut n| std::mem::take(&mut *n))
+            .map(|mut n| std::mem::take(&mut n.pending))
             .unwrap_or_default()
     }
     #[cfg(test)]
     {
-        NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+        NOTICES.with(|n| std::mem::take(&mut n.borrow_mut().pending))
     }
 }
 
@@ -988,6 +1016,26 @@ mod tests {
         let shown = root_dir().unwrap().join("sessions").display().to_string();
         sessions_dir().unwrap();
         assert!(!take_notices().iter().any(|n| n.contains(&shown)));
+    }
+
+    /// Where the mode can't be changed (vfat, exfat, CIFS, WSL's drvfs) the
+    /// folder is found open on every lookup: each one raised the notice
+    /// again, and the repeats pushed real messages out of the log.
+    #[test]
+    fn a_notice_already_given_is_not_given_again() {
+        notice("sessions is readable by other users".to_string());
+        notice("sessions is readable by other users".to_string());
+        notice("themes is readable by other users".to_string());
+        assert_eq!(
+            take_notices(),
+            [
+                "sessions is readable by other users",
+                "themes is readable by other users"
+            ]
+        );
+
+        notice("sessions is readable by other users".to_string());
+        assert!(take_notices().is_empty(), "once shown, it stays said");
     }
 
     /// A file where a folder belongs is said plainly, not left to fail as

@@ -714,6 +714,7 @@ mod tests {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         }
     }
 

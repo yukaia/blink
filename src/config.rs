@@ -266,6 +266,13 @@ impl Config {
 /// A symlinked `config.ini` (dotfiles) is written through to its target:
 /// renaming a new file over the link replaced it with a plain file, cut
 /// off from the dotfiles.
+///
+/// A value the loader would read back as something else is refused, and
+/// the file left as it was. The value goes in as text, and the parser has
+/// its own reading of some text: `theme = '90s` (a theme file may be named
+/// `'90s.ini`) opens a quoted string, which stopped the next start with a
+/// config error, or closed at a later quote and took the settings between
+/// with it.
 pub fn save_setting(section: &str, key: &str, value: &str) -> Result<()> {
     if value.contains(['\n', '\r']) {
         return Err(BlinkError::other(format!(
@@ -284,10 +291,36 @@ pub fn save_setting(section: &str, key: &str, value: &str) -> Result<()> {
         }
     };
     let edited = set_in_text(&text, section, key, value);
+    // A file that doesn't parse is still edited on its one line; there the
+    // value is checked on a line of its own, which is all that can be.
+    let alone = format!("[{section}]\n{key} = {value}\n");
+    if read_back(&edited, section, key)
+        .or_else(|| read_back(&alone, section, key))
+        .as_deref()
+        != Some(value)
+    {
+        return Err(BlinkError::other(format!(
+            "`{key}` can't be saved: `{}` would not read back from {} as written \
+             (a value can't start with a quote, hold a backslash, or start or \
+             end with a space)",
+            crate::error::sanitize_display(value),
+            path.display()
+        )));
+    }
     paths::atomic_write(&path, |f| {
         use std::io::Write as _;
         f.write_all(edited.as_bytes())
     })
+}
+
+/// What the loader would take as `key` in `[section]` from `text`: the
+/// first one, as [`Config::parse_file`] reads it, untrimmed. `None` when
+/// `text` doesn't parse or doesn't set it.
+fn read_back(text: &str, section: &str, key: &str) -> Option<String> {
+    let ini = Ini::load_from_str(text.strip_prefix('\u{FEFF}').unwrap_or(text)).ok()?;
+    ini.section_all(Some(section))
+        .find_map(|props| props.get(key))
+        .map(str::to_string)
 }
 
 /// Write the commented default `config.ini`.
@@ -886,6 +919,52 @@ pub(crate) mod tests {
     fn a_value_with_a_line_break_isnt_saved() {
         let _home = crate::paths::test_home();
         assert!(save_setting("general", "theme", "a\nmouse = false").is_err());
+    }
+
+    /// A theme file can be named `'90s.ini`, and `t` saved `theme = '90s`:
+    /// a quoted string that never closes, so blink didn't start again — or
+    /// one that closed lines later and swallowed the settings in between.
+    #[test]
+    fn a_value_that_would_not_read_back_as_itself_isnt_saved() {
+        let _home = crate::paths::test_home();
+        let path = paths::config_file().unwrap();
+        let before = "[general]\ntheme = nord\nconfirm_quit = false\n; it's mine\n";
+        fs::write(&path, before).unwrap();
+
+        for value in ["'90s", "\"90s", "'a'", " padded", "back\\slash"] {
+            let e = save_setting("general", "theme", value)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("`theme` can't be saved"), "{value:?}: {e}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), before, "{value:?}");
+        }
+
+        // A quote that doesn't open the value is only a character.
+        save_setting("general", "theme", "it's").unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().general.theme, "it's");
+    }
+
+    /// The check is on what the loader would read, so a line it doesn't
+    /// read from — a second `theme` — doesn't get a good value refused.
+    #[test]
+    fn the_value_is_checked_where_the_loader_reads_it() {
+        let _home = crate::paths::test_home();
+        let path = paths::config_file().unwrap();
+        fs::write(&path, "[general]\na = 1\n[x]\n[general]\ntheme = b\n").unwrap();
+        save_setting("general", "theme", "aura").unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().general.theme, "aura");
+    }
+
+    /// With nothing that parses to check against, the value is checked on
+    /// a line of its own.
+    #[test]
+    fn a_file_that_doesnt_parse_still_refuses_a_value_that_wouldnt_read_back() {
+        let _home = crate::paths::test_home();
+        let path = paths::config_file().unwrap();
+        let before = "[general\ntheme = nord\n";
+        fs::write(&path, before).unwrap();
+        assert!(save_setting("general", "theme", "'90s").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 
     /// The first run's "documented file to edit" had no documentation.

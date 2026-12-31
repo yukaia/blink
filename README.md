@@ -414,9 +414,17 @@ syntax:
 BLINK_LOG_FILE=/tmp/blink.log BLINK_LOG=debug blink
 ```
 
-At debug level the file records hostnames, usernames and remote paths. On
-Unix it is created with mode 0600; if it already exists with looser
-permissions blink warns rather than silently tightening a path you chose.
+At debug level the file records hostnames, usernames and remote paths. At
+trace level the libraries blink is built on log too, and for FTP and FTPS
+that is every command sent and every reply received: file and folder names,
+and the username. The one command that carries the password is written as
+`PASS <redacted>`; the password itself is cut before the line reaches the
+file. Treat a trace log as private all the same, and turn it off when you
+are done with it.
+
+On Unix the file is created with mode 0600; if it already exists with
+looser permissions blink warns rather than silently tightening a path you
+chose.
 
 ## Configuration
 
@@ -549,6 +557,15 @@ mouse = true
 Comments go on lines of their own: a `;` after a value is read as part of
 the value. The first run writes a commented file like this one.
 
+In a value, a backslash starts an escape, here and in session and theme
+files alike: `\\` is one backslash, `\t` a tab, `\n` a line break, and
+before most other characters the backslash is simply dropped. So a Windows
+path has to be written with each backslash doubled —
+`key_path = C:\\Users\\me\\.ssh\\id_ed25519` — or it loads as
+`C:Usersme.sshid_ed25519`. Files blink writes are already written this way.
+A value that starts with `"` or `'` is a quoted string, read up to the
+matching quote.
+
 blink only ever changes the `theme` line (when you press `t`), editing it in
 place: your comments, layout, other settings and anything you changed while
 blink was running are left as they are. A symlinked `config.ini` is written
@@ -611,6 +628,28 @@ accept_invalid_certs = false
 
 There is no password key: passwords are never written to disk.
 
+Every `.ini` file in `sessions/` is a session, called by the `name` inside
+it, not by its file name. A session blink creates is written to
+`<name>-<8 hex digits>.ini`: the name with characters that are awkward in a
+file name replaced by `_`, and the start of the name's SHA-256, which keeps
+names that differ only in those characters apart. Renamed in blink (the
+edit form, or `Ctrl-S` under a new name), such a session moves to the file
+for its new name.
+
+A file you name yourself — `production.ini`, say, or a symlink into your
+dotfiles — stays yours. Everything blink saves to that session (an edit,
+`Ctrl-S`, a theme chosen with `t`, an accepted certificate) goes back into
+the same file, through the symlink if it is one, and renaming the session
+in blink changes the `name` line and leaves the file where it is. Deleting
+the session in blink deletes the file (for a symlink, the link). Keep names
+unique: two files with the same `name` show up as two sessions that blink
+can't tell apart when deleting.
+
+As in `config.ini`, comments go on lines of their own, and a backslash in a
+value has to be doubled (`key_path = C:\\Users\\me\\.ssh\\id_ed25519`).
+blink rewrites the whole session file when it saves, so comments in it are
+not kept.
+
 ### `themes/<name>.ini` — user themes
 
 ```ini
@@ -647,7 +686,10 @@ Names are matched ignoring case, with spaces read as hyphens, for built-ins
 and user themes alike: `Tokyo Night` is `tokyo-night`, and `My Theme.ini`
 is selected by `my-theme`. A user theme with a built-in's name replaces it.
 A file whose name contains `:` or `..` can't be selected and is skipped
-(`blink themes` says so).
+(`blink themes` says so). A file whose name a config value can't hold as
+written — one starting with a quote, such as `'90s.ini` — can be shown with
+`t`, but the choice isn't saved: the log says why, and `config.ini` (or the
+session's file) is left as it was. Rename the file to keep it.
 
 ## Hotkeys
 
@@ -1030,7 +1072,11 @@ declaring huge dimensions is still rejected.
 ### Credential handling
 
 - Passwords and SSH key passphrases are held in memory only for the
-  duration of the connected session and are never written to disk.
+  duration of the connected session and are never written to disk: not to
+  a session file, and not to the log. blink logs neither itself. One of
+  its libraries does trace the FTP login command, at `BLINK_LOG=trace`
+  only, and blink replaces the password in that line with `<redacted>`
+  before it is written (see [Logging](#logging)).
 - In-memory copies are wrapped in `zeroize::Zeroizing<String>` so the
   underlying allocation is wiped when the credential is dropped (cleared
   on disconnect / quit / connect failure). A long-running blink process

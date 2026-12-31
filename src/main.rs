@@ -245,7 +245,7 @@ fn init_tracing() -> Vec<String> {
                     .with_env_filter(filter)
                     // Server-supplied text reaches the log through tracing
                     // fields; see `SanitizedLog`.
-                    .with_writer(move || crate::error::SanitizedLog(SharedFile(file.clone())))
+                    .with_writer(move || crate::error::SanitizedLog::new(SharedFile(file.clone())))
                     .with_ansi(false)
                     .try_init();
                 return warnings;

@@ -3588,6 +3588,7 @@ mod integration {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         }
     }
 
@@ -3735,6 +3736,7 @@ mod integration {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -3953,6 +3955,7 @@ mod integration {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -4004,6 +4007,7 @@ mod integration {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
         let mut fut = Box::pin(SftpTransport::connect(
@@ -5925,6 +5929,7 @@ mod integration {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         };
 
         let dir = std::env::temp_dir().join(format!("blink-disp-{port}"));

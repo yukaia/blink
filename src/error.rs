@@ -346,26 +346,91 @@ pub(crate) fn sanitize_log(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A log writer that passes everything through [`sanitize_log`].
+/// How suppaftp's trace of the login command starts; the password is the
+/// rest of the line. See [`redact_ftp_password`].
+const FTP_PASSWORD_COMMAND: &str = "CC OUT: PASS ";
+
+/// One log event with an FTP password taken out of it.
+///
+/// tracing-subscriber's default features route the `log` records of
+/// dependencies into blink's log, and suppaftp traces every command it
+/// sends as `CC OUT: <command>` — the login's `PASS <password>` among
+/// them. With `BLINK_LOG=trace` the log file held the password of every
+/// FTP and FTPS connection. suppaftp's `no-log` feature would stop that by
+/// turning `log` off for every crate, so the password is cut here instead
+/// and the rest of the trace kept: it is what shows what a server was sent.
+///
+/// Everything after the command goes, to the end of the event: a password
+/// may hold spaces, and nothing that follows it is worth the risk.
+fn redact_ftp_password(event: &str) -> Cow<'_, str> {
+    let Some(at) = event.find(FTP_PASSWORD_COMMAND) else {
+        return Cow::Borrowed(event);
+    };
+    let end = if event.ends_with('\n') { "\n" } else { "" };
+    Cow::Owned(format!(
+        "{}<redacted>{end}",
+        &event[..at + FTP_PASSWORD_COMMAND.len()]
+    ))
+}
+
+/// A log writer that passes everything through [`sanitize_log`], and keeps
+/// an FTP password out of the file ([`redact_ftp_password`]).
 ///
 /// The debug log carries server-supplied text — remote paths, file names,
 /// error messages — in tracing fields that nothing else sanitizes, so a name
 /// holding an escape sequence reached the file intact and ran in the
-/// terminal of whoever `cat`s or `tail`s it. tracing-subscriber formats each
-/// event whole and writes it in one call, so a call never splits a
-/// character, and its one trailing newline is the event's end — which is
-/// what lets [`sanitize_log`] tell it from a forged one.
-pub(crate) struct SanitizedLog<W>(pub W);
+/// terminal of whoever `cat`s or `tail`s it.
+///
+/// One writer is made per event, and the event is held until the write
+/// that ends in its newline (or until the writer is dropped), then written
+/// whole. tracing-subscriber does hand over each event in one call, but
+/// the redaction shouldn't rest on that: cut in two, `PASS` or the
+/// password would get past a check made on each piece. The event's one
+/// trailing newline is its end — which is what lets [`sanitize_log`] tell
+/// it from a forged one.
+pub(crate) struct SanitizedLog<W: io::Write> {
+    out: W,
+    event: Vec<u8>,
+}
+
+impl<W: io::Write> SanitizedLog<W> {
+    pub(crate) fn new(out: W) -> Self {
+        Self {
+            out,
+            event: Vec::new(),
+        }
+    }
+
+    /// Write out the event held so far.
+    fn finish(&mut self) -> io::Result<()> {
+        if self.event.is_empty() {
+            return Ok(());
+        }
+        let event = std::mem::take(&mut self.event);
+        let text = String::from_utf8_lossy(&event);
+        let text = redact_ftp_password(&text);
+        self.out.write_all(sanitize_log(&text).as_bytes())
+    }
+}
 
 impl<W: io::Write> io::Write for SanitizedLog<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let text = String::from_utf8_lossy(buf);
-        self.0.write_all(sanitize_log(&text).as_bytes())?;
+        self.event.extend_from_slice(buf);
+        if buf.ends_with(b"\n") {
+            self.finish()?;
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.out.flush()
+    }
+}
+
+impl<W: io::Write> Drop for SanitizedLog<W> {
+    fn drop(&mut self) {
+        // An event that never got its newline. Nowhere to report a failure.
+        let _ = self.finish();
     }
 }
 
@@ -375,13 +440,89 @@ pub type Result<T> = std::result::Result<T, BlinkError>;
 mod tests {
     use super::*;
 
+    /// What reaches the file when a log writer is given `writes`, one
+    /// call each, and then dropped as the writer of one event is.
+    fn logged(writes: &[&str]) -> String {
+        use std::io::Write as _;
+        let mut file = Vec::new();
+        {
+            let mut out = SanitizedLog::new(&mut file);
+            for w in writes {
+                out.write_all(w.as_bytes()).unwrap();
+            }
+        }
+        String::from_utf8(file).unwrap()
+    }
+
     #[test]
     fn the_log_writer_neutralises_escapes_and_keeps_its_layout() {
+        assert_eq!(
+            logged(&["remote=/a\x1b[2Jb\u{202E}c\tok\n"]),
+            "remote=/a [2Jb c\tok\n"
+        );
+    }
+
+    /// suppaftp traces every control command, `PASS <password>` among
+    /// them, and its `log` records reach this writer: at trace level the
+    /// log file held the FTP password of every connection.
+    #[test]
+    fn the_log_writer_keeps_the_ftp_password_out_of_the_file() {
+        let line = "2026-12-31T10:00:00.000000Z TRACE suppaftp::async_ftp::tokio_ftp::control: \
+                    CC OUT: PASS hunter2 and more\n";
+        let written = logged(&[line]);
+        assert!(!written.contains("hunter2"), "{written}");
+        assert!(!written.contains("and more"), "a password may hold spaces");
+        assert!(
+            written.ends_with("control: CC OUT: PASS <redacted>\n"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn the_log_writer_keeps_the_rest_of_the_ftp_trace() {
+        for line in [
+            "TRACE suppaftp: CC OUT: USER me\n",
+            "TRACE suppaftp: CC OUT: CWD /PASS word\n",
+            "TRACE suppaftp: CC IN: [50, 51, 48]\n",
+            "DEBUG blink: PASS is not a command here\n",
+        ] {
+            assert_eq!(logged(&[line]), line);
+        }
+    }
+
+    /// One event in several writes: the password is no safer for the
+    /// command or the password itself having been cut in two.
+    #[test]
+    fn the_log_writer_redacts_a_password_split_across_writes() {
+        for writes in [
+            &["TRACE suppaftp: CC OUT: PA", "SS hunter2\n"][..],
+            &["TRACE suppaftp: CC OUT: PASS hun", "ter2\n"],
+            &["TRACE suppaftp: CC OUT: PASS ", "hunter2", "\n"],
+            // Never ended: written out when the writer goes.
+            &["TRACE suppaftp: CC OUT: PASS hun", "ter2"],
+        ] {
+            let written = logged(writes);
+            assert!(!written.contains("ter2"), "{writes:?}: {written}");
+            assert!(
+                written.starts_with("TRACE suppaftp: CC OUT: PASS <redacted>"),
+                "{writes:?}: {written}"
+            );
+        }
+    }
+
+    /// Held back until its line ends, a multi-byte character cut by a
+    /// write arrives whole instead of as two replacement characters.
+    #[test]
+    fn the_log_writer_joins_a_character_split_across_writes() {
         use std::io::Write as _;
-        let mut out = SanitizedLog(Vec::new());
-        out.write_all("remote=/a\x1b[2Jb\u{202E}c\tok\n".as_bytes())
-            .unwrap();
-        assert_eq!(String::from_utf8(out.0).unwrap(), "remote=/a [2Jb c\tok\n");
+        let mut file = Vec::new();
+        {
+            let mut out = SanitizedLog::new(&mut file);
+            let bytes = "name=é\n".as_bytes();
+            out.write_all(&bytes[..6]).unwrap();
+            out.write_all(&bytes[6..]).unwrap();
+        }
+        assert_eq!(String::from_utf8(file).unwrap(), "name=é\n");
     }
 
     #[test]
@@ -601,11 +742,7 @@ mod tests {
     /// started a line of its own: a server could forge log entries.
     #[test]
     fn a_newline_inside_a_log_event_is_spelled_out() {
-        use std::io::Write as _;
-        let mut out = SanitizedLog(Vec::new());
-        out.write_all(b"WARN remote=x\n2026-11-19T10:00:00Z ERROR fake\n")
-            .unwrap();
-        let written = String::from_utf8(out.0).unwrap();
+        let written = logged(&["WARN remote=x\n2026-11-19T10:00:00Z ERROR fake\n"]);
         assert_eq!(
             written, "WARN remote=x\\n2026-11-19T10:00:00Z ERROR fake\n",
             "one event, one line"

@@ -81,12 +81,30 @@ impl App {
         }
     }
 
-    /// Delete the file of a session just saved under a new name. Shared by
-    /// the edit form and Ctrl+S.
+    /// Delete the file the connected session had before Ctrl+S saved it
+    /// under a new name. Ctrl+S has made that session the current one by
+    /// the time it calls this.
+    ///
+    /// A session in a file the user named ([`Session::file`]) was renamed
+    /// inside that file, so nothing is left under the old name. Looking for
+    /// it there found nothing and warned — or found another session of the
+    /// same name, in a file of its own, and deleted that.
+    pub(super) fn remove_renamed_session(&mut self, old_name: &str) {
+        let renamed_in_place = self
+            .current_session
+            .as_ref()
+            .is_some_and(|s| s.file.is_some());
+        if !renamed_in_place {
+            self.remove_old_session_file(old_name);
+        }
+    }
+
+    /// Delete the file blink named for `old_name`, its session now saved
+    /// under another. Shared by the edit form and Ctrl+S.
     ///
     /// A failure only warns: the session is saved under its new name, and
     /// the old file staying behind doesn't undo that.
-    pub(super) fn remove_renamed_session(&mut self, old_name: &str) {
+    fn remove_old_session_file(&mut self, old_name: &str) {
         if let Err(e) = Session::delete(old_name) {
             self.push_log(
                 LogLevel::Warn,
@@ -145,10 +163,15 @@ impl App {
 
         // Look up the underlying session so we keep protocol / auth / theme
         // overrides intact (those aren't editable here).
+        //
+        // The one under the cursor, which is the one the form was opened
+        // on: two files can hold sessions of one name, and the first by
+        // name may be the other.
         let Some(original) = self
             .sessions
-            .iter()
-            .find(|s| s.name == form.original_name)
+            .get(self.session_cursor)
+            .filter(|s| s.name == form.original_name)
+            .or_else(|| self.sessions.iter().find(|s| s.name == form.original_name))
             .cloned()
         else {
             form.error = Some("original session not found".into());
@@ -214,14 +237,18 @@ impl App {
             cert_sha256,
             // Not on the form: kept as the file had it.
             upload_mode: original.upload_mode,
+            // Nor is where it is kept.
+            file: original.file.clone(),
         };
 
         match updated.save() {
             Ok(()) => {
                 // If the rename succeeded, drop the old `.ini` file. We do
                 // this AFTER save so a save failure doesn't lose the original.
-                if name != form.original_name {
-                    self.remove_renamed_session(&form.original_name);
+                // A file the user named has no old file: the session was
+                // renamed inside it.
+                if name != form.original_name && original.file.is_none() {
+                    self.remove_old_session_file(&form.original_name);
                 }
                 // Its checkpoints follow it: they are keyed by name, and left
                 // under the old one they were never offered again. Keyed by
@@ -682,6 +709,7 @@ mod tests {
             accept_invalid_certs: true,
             cert_sha256: Some("ab".repeat(32)),
             upload_mode: None,
+            file: None,
         }
     }
 
@@ -851,6 +879,110 @@ mod tests {
             .collect();
         assert_eq!(names, ["archive"]);
         assert_eq!(a.sessions[a.session_cursor].name, "archive");
+    }
+
+    // -- a session in a file the user named ---------------------------------
+
+    /// `sessions/work.ini`, holding a session called `office`, listed.
+    fn hand_named() -> (App, paths::TestHome) {
+        let home = paths::test_home();
+        std::fs::write(
+            paths::sessions_dir().unwrap().join("work.ini"),
+            "[session]\nname = office\nprotocol = sftp\nhost = h.example\n",
+        )
+        .unwrap();
+        let mut a = app();
+        a.sessions = Session::list_all().unwrap();
+        (a, home)
+    }
+
+    fn session_files() -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(paths::sessions_dir().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The edit form saved `office-<hash>.ini` beside `work.ini`: two
+    /// sessions called office, the edit in only one of them.
+    #[test]
+    fn editing_a_session_in_a_file_the_user_named_saves_to_that_file() {
+        let (mut a, _home) = hand_named();
+        a.screen = Screen::SessionSelect;
+        a.open_edit_session();
+        form(&mut a).port = "2222".into();
+
+        a.submit_edit_session();
+
+        assert_eq!(session_files(), ["work.ini"]);
+        assert_eq!(on_disk("office").port, 2222);
+        assert_eq!(a.sessions.len(), 1);
+    }
+
+    /// Renamed in the form, the session keeps its file: the new name goes
+    /// into it, and there is no old file to remove or to warn about.
+    #[test]
+    fn renaming_a_session_in_a_file_the_user_named_renames_it_in_place() {
+        let (mut a, _home) = hand_named();
+        a.screen = Screen::SessionSelect;
+        a.open_edit_session();
+        form(&mut a).name = "home".into();
+
+        a.submit_edit_session();
+
+        assert_eq!(session_files(), ["work.ini"]);
+        assert_eq!(on_disk("home").host, "h.example");
+        assert!(logged(&a, "session updated: home"), "{:?}", a.log);
+        assert!(!logged(&a, "failed to remove old file"), "{:?}", a.log);
+    }
+
+    /// Ctrl+S under a new name renames a saved session; one in a file the
+    /// user named is renamed where it is, like the edit form does it.
+    #[test]
+    fn ctrl_s_under_a_new_name_renames_a_hand_named_session_in_place() {
+        let (mut a, _home) = hand_named();
+        a.current_session = Some(a.sessions[0].clone());
+        a.current_session_saved = true;
+        a.screen = Screen::SaveSession;
+        a.save_session_input = "home".into();
+        a.local.path = "/l".into();
+
+        a.handle_save_session(press(KeyCode::Enter));
+
+        assert_eq!(a.save_session_error, None);
+        assert_eq!(session_files(), ["work.ini"]);
+        assert_eq!(on_disk("home").host, "h.example");
+        assert!(logged(&a, "session renamed: office → home"), "{:?}", a.log);
+        assert!(!logged(&a, "failed to remove old file"), "{:?}", a.log);
+
+        // And saved again under the same name, it is still that file.
+        a.screen = Screen::SaveSession;
+        a.save_session_input = "home".into();
+        a.handle_save_session(press(KeyCode::Enter));
+        assert_eq!(session_files(), ["work.ini"]);
+    }
+
+    /// Two files may hold a session of one name (blink used to make the
+    /// second itself). Renaming the one in the user's file must not take
+    /// the other for its leftover and delete it.
+    #[test]
+    fn renaming_a_hand_named_session_leaves_another_of_the_same_name() {
+        let (mut a, _home) = hand_named();
+        let mut twin = Session::from_url("sftp://me@twin.example").unwrap();
+        twin.name = "office".into();
+        twin.save().unwrap();
+        a.sessions = Session::list_all().unwrap();
+        a.session_cursor = a.sessions.iter().position(|s| s.file.is_some()).unwrap();
+        a.screen = Screen::SessionSelect;
+        a.open_edit_session();
+        form(&mut a).name = "home".into();
+
+        a.submit_edit_session();
+
+        assert_eq!(session_files().len(), 2);
+        assert_eq!(on_disk("office").host, "twin.example");
     }
 
     /// Saving under a name another session has would write over it.
