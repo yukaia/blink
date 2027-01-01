@@ -33,6 +33,13 @@ impl FtpTransport {
         })
     }
 
+    /// The session this connects with, for a test that needs a second
+    /// connection to the same server.
+    #[cfg(test)]
+    pub(super) fn session(&self) -> &Session {
+        &self.session
+    }
+
     /// Replace the stream with a fresh connection and login.
     async fn reopen(&mut self) -> Result<()> {
         let password = self.password.as_ref().map(|p| p.as_str());

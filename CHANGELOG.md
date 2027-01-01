@@ -1070,7 +1070,16 @@ the git history for those.
   - Cancelling part way no longer leaves the old file moved aside with
     nothing under its name. Once started, the replace runs to its end.
   - A `.blink-old` file left by an earlier attempt no longer stops that
-    name being replaced ever again (SFTP).
+    name being replaced ever again. It is cleared when the file it was a
+    copy of is there; if it can't be removed, the error names it.
+  - An upload of a file whose replace is still running (one cancelled and
+    queued again) waits for the replace to end before it touches the
+    partial they share, for up to the minute every step is given. It
+    could start over that partial, and the first replace then put a
+    half-written file under the name, or left the old one moved aside.
+  - Quitting waits up to 5 seconds for a replace under way, and says so.
+    It used to stop it where it stood, which could be with the old file
+    moved aside. No file is moved aside once blink is quitting.
 - **An FTP connection is not used again after a command went unanswered**
   in three more places: creating a folder after a listing timed out, and
   two ends of an upload's replace step. A late reply was read as the
@@ -1099,7 +1108,12 @@ the git history for those.
 - **A transfer cancelled as it finishes is reported once**, as cancelled
   or as complete, not as both.
 - **`kill -INT` and `kill -QUIT` end blink cleanly**, as SIGTERM and
-  SIGHUP do.
+  SIGHUP do. Once the terminal is restored, any of the four (so Ctrl+C
+  and Ctrl+\ too) ends blink on the spot, as it would a program that
+  never caught it: what it skips is the wait for a replace, and any notes
+  still to be printed.
+- **Quitting no longer waits without limit on a file operation or an
+  image decode still running.** It gives them 2 seconds.
 - **Windows: a paste longer than 4,096 characters stays a paste to its
   last key.** A trailing newline could arrive as Enter and submit the
   prompt.
@@ -1114,6 +1128,9 @@ the git history for those.
 
 - Added `rustls-native-certs` 0.8, to read the system's trust store for
   FTPS. It brings no crypto backend of its own.
+- Added `signal-hook` 0.3 as a direct dependency on Unix, to give a
+  signal its default action back once the terminal is restored. It was
+  already in the tree through crossterm; nothing new is compiled.
 
 - `russh` 0.64 -> 0.65, for RUSTSEC-2026-0495 (russh's agent server, which
   blink does not run). No changes outside the test server. It still pins

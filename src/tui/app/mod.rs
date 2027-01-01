@@ -658,9 +658,12 @@ impl App {
         // Cleanup, however the loop ended: a terminal error returned
         // straight past it, and marks the checkpoint debounce held back
         // were lost, their jobs transferred again on resume. Stop the
-        // dispatcher loop; in-flight workers are orphaned and run to
-        // completion against the runtime tear-down — we don't await them
-        // here. The cached password is dropped along with self.
+        // dispatcher loop; in-flight workers are orphaned and run on
+        // until the runtime is torn down — we don't await them here. The
+        // one thing of theirs that is waited for is a file being replaced
+        // on the server, once the terminal is restored: see
+        // `tui::finish_replaces`. The cached password is dropped along
+        // with self.
         if let Some(d) = self.dispatcher.take() {
             d.shutdown().await;
         }

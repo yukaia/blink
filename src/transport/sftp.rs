@@ -1504,9 +1504,12 @@ async fn read_local_full<R: tokio::io::AsyncRead + Unpin>(
 /// present" or "old file aside, complete new file at `part`" — never a
 /// truncated file under the final name, and never neither file. Once the
 /// old file starts to move, the rest runs whether or not the caller is
-/// still there to wait for it (see [`replace_via_aside`]).
+/// still there to wait for it (see [`replace_via_aside`]), and `dest` on
+/// `origin` is recorded as being replaced until it has (see
+/// [`super::Replaces`]).
 async fn finalize_remote_rename(
     raw: &Arc<RawSftpSession>,
+    origin: &str,
     posix_rename: bool,
     part: &str,
     dest: &str,
@@ -1554,7 +1557,13 @@ async fn finalize_remote_rename(
     // abort between two steps dropped the rest with the old file moved
     // aside and nothing under its name, and nothing to say so. The task
     // holds the session, which keeps the connection up until it's done.
+    //
+    // Recorded as in flight from before the task starts until the task is
+    // gone: the next upload to `dest` waits for that, and so does quitting.
+    let in_flight = super::REPLACES.enter(origin, dest);
+    in_flight.may_move_aside(dest)?;
     let replace = tokio::spawn(replace_via_aside(
+        in_flight,
         Arc::clone(raw),
         part.to_string(),
         dest.to_string(),
@@ -1589,7 +1598,10 @@ async fn rename_step(raw: &RawSftpSession, dest: &str, from: &str, to: &str) -> 
 /// `refused` to: move the file aside, rename, and remove the old file, or
 /// move it back if the rename fails again. See [`finalize_remote_rename`],
 /// which runs this where a cancel can't stop it half way.
+///
+/// `_in_flight` is held to the end, however that comes.
 async fn replace_via_aside(
+    _in_flight: super::ReplaceInFlight,
     raw: Arc<RawSftpSession>,
     part: String,
     dest: String,
@@ -1913,11 +1925,19 @@ impl Transport for SftpTransport {
     ) -> Result<()> {
         let (mut local, total) = super::open_upload_source(local_path).await?;
 
+        let origin = self.origin.clone();
         let xfer = self.transfer_session().await?;
         let raw = Arc::clone(&xfer.raw);
         let write_chunk = xfer.write_chunk;
         let do_fsync = xfer.fsync;
         let posix_rename = xfer.posix_rename;
+
+        // Before anything is asked about the destination or done to its
+        // partial: an earlier upload's replace may still be moving both.
+        // See `Replaces::wait_for`.
+        super::REPLACES
+            .wait_for(&origin, remote_path, idle_timeout())
+            .await?;
 
         // Stream into the remote partial (`remote_part_path`) and rename
         // onto the final name only on success — the remote mirror of the download path. An
@@ -2025,7 +2045,7 @@ impl Transport for SftpTransport {
         let result = result.and(closed);
 
         match result {
-            Ok(()) => finalize_remote_rename(&raw, posix_rename, &part, remote_path).await,
+            Ok(()) => finalize_remote_rename(&raw, &origin, posix_rename, &part, remote_path).await,
             Err(e) => {
                 // Uploads don't resume, so a partial has no future value —
                 // remove it best-effort so failed uploads don't litter the
@@ -2082,7 +2102,7 @@ impl Transport for SftpTransport {
         }
         let xfer = self.transfer_session().await?;
         let (raw, posix_rename) = (Arc::clone(&xfer.raw), xfer.posix_rename);
-        finalize_remote_rename(&raw, posix_rename, from, to).await
+        finalize_remote_rename(&raw, &self.origin, posix_rename, from, to).await
     }
 
     async fn delete_file(&mut self, remote_path: &str) -> Result<()> {
@@ -4938,7 +4958,8 @@ mod integration {
         let mut transport = connect(port).await;
         let raw = Arc::clone(&transport.transfer_session().await.unwrap().raw);
 
-        let replaced = super::finalize_remote_rename(&raw, false, "/gone.txt", "/b.txt").await;
+        let replaced =
+            super::finalize_remote_rename(&raw, "a@test:1", false, "/gone.txt", "/b.txt").await;
 
         assert!(replaced.is_err());
         let files = store.lock().await;
@@ -5016,7 +5037,8 @@ mod integration {
         let raw = Arc::clone(&transport.transfer_session().await.unwrap().raw);
 
         let replaced =
-            super::finalize_remote_rename(&raw, false, "/up.bin.blink-part", "/up.bin").await;
+            super::finalize_remote_rename(&raw, "a@test:2", false, "/up.bin.blink-part", "/up.bin")
+                .await;
 
         assert!(replaced.is_err());
         let files = store.lock().await;
@@ -5640,6 +5662,81 @@ mod integration {
             "the replacement to finish after the cancel",
         )
         .await;
+    }
+
+    /// A cancelled upload's destination is free at once, but its replace
+    /// carries on. The same file queued again used to clear the partial
+    /// and write it anew while that replace was still to rename it: here
+    /// the first replace then found the second upload in its place and
+    /// couldn't put the old file back, and on a server that answers in
+    /// another order it put a half-written partial under the name.
+    #[tokio::test]
+    async fn an_upload_requeued_after_a_cancel_waits_for_the_replace_still_running() {
+        let store = store_with_old_file(&[]).await;
+        store
+            .lock()
+            .await
+            .insert(SLOW_ASIDE_REPLY_KEY.to_string(), b"300".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut first = connect(port).await;
+        let mut second = connect(port).await;
+        let home = crate::paths::test_home();
+        let src = home.path().join("f.bin");
+        std::fs::write(&src, b"new").unwrap();
+        let aside = crate::transport::remote_aside_path("/f.bin");
+
+        let job = tokio::spawn(async move { first.upload(&src, "/f.bin", None).await });
+        with_timeout(
+            async {
+                while !store.lock().await.contains_key(&aside) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+            "the old file to be moved aside",
+        )
+        .await;
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        // No slow reply for the second upload's own replace.
+        store.lock().await.remove(SLOW_ASIDE_REPLY_KEY);
+
+        with_timeout(
+            upload_bytes(&mut second, "/f.bin", b"newer"),
+            "the second upload",
+        )
+        .await
+        .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"newer"[..]));
+        let left: Vec<&String> = files.keys().filter(|k| k.contains(".blink-")).collect();
+        assert!(left.is_empty(), "both replaces ran to their end: {left:?}");
+    }
+
+    /// The wait has the deadline every step has. Past it the upload fails
+    /// before it has touched the partial the replace is using.
+    #[tokio::test]
+    async fn an_upload_gives_up_on_a_replace_that_never_ends() {
+        super::IDLE_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let store = store_with_old_file(&[]).await;
+        let part = crate::transport::remote_part_path("/f.bin");
+        store.lock().await.insert(part.clone(), b"theirs".to_vec());
+        let (port, _c) = start_server(store.clone()).await;
+        let mut transport = connect(port).await;
+        let origin = crate::transport::origin_of(&test_session(port));
+        let _replacing = crate::transport::REPLACES.enter(&origin, "/f.bin");
+
+        let err = with_timeout(
+            upload_bytes(&mut transport, "/f.bin", b"new"),
+            "the wait to be given up on",
+        )
+        .await
+        .expect_err("the file is still being replaced");
+
+        assert!(err.to_string().contains("still being replaced"), "{err}");
+        let files = store.lock().await;
+        assert_eq!(files.get("/f.bin").map(Vec::as_slice), Some(&b"old"[..]));
+        assert_eq!(files.get(&part).map(Vec::as_slice), Some(&b"theirs"[..]));
     }
 
     /// A listing is read until the server says it has ended, and one that

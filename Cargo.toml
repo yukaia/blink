@@ -126,6 +126,11 @@ libc = "0.2"
 # A safe `geteuid`, for telling the user's own symlinks from planted ones;
 # see `plan::foreign_symlink`. Already in the graph through crossterm.
 rustix = { version = "1", default-features = false, features = ["process"] }
+# Giving a signal its default action back once the TUI has let go of the
+# terminal; see `tui::stop_signals_end_the_process`. Already in the graph
+# through crossterm, and the safe face of what would otherwise be `unsafe`
+# calls to `sigaction`.
+signal-hook = { version = "0.3", default-features = false }
 
 [profile.release]
 lto = "thin"

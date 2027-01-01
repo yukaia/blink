@@ -120,11 +120,41 @@ fn error_line(e: &crate::error::BlinkError) -> String {
     format!("error: {}", sanitize_display(&e.to_string()))
 }
 
+/// Run one command to its end, on a runtime of its own.
+fn run(cli: Cli, log_warnings: Vec<String>) -> Result<()> {
+    on_a_runtime(run_command(cli, log_warnings), BLOCKING_TASK_WAIT)?
+}
+
+/// How long the way out waits for work still on the runtime's blocking
+/// threads: a file operation of a transfer the quit has already stopped,
+/// an image being decoded for a viewer that is gone. Nothing reads what
+/// they return any more. Two seconds lets the ordinary ones end as they
+/// normally would, and is short enough not to be taken for a hang.
+const BLOCKING_TASK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run `command` on a new runtime, then shut the runtime down, waiting
+/// `blocking_task_wait` at most for its blocking threads.
+///
+/// Dropping a runtime, which is how `#[tokio::main]` ends, waits for every
+/// blocking task that has started, with no limit: blink then sat at the
+/// restored terminal for as long as a large image took to decode, or for
+/// good on a file operation against a network mount that had gone.
+fn on_a_runtime<T>(
+    command: impl Future<Output = T>,
+    blocking_task_wait: std::time::Duration,
+) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(command);
+    runtime.shutdown_timeout(blocking_task_wait);
+    Ok(output)
+}
+
 /// Run one command. `log_warnings` are about logging itself (a bad
 /// `BLINK_LOG`, an unusable `BLINK_LOG_FILE`): the TUI puts them in its log,
 /// where they can be read, and anything else prints them first.
-#[tokio::main]
-async fn run(cli: Cli, log_warnings: Vec<String>) -> Result<()> {
+async fn run_command(cli: Cli, log_warnings: Vec<String>) -> Result<()> {
     let Some(command) = cli.command else {
         let (config, theme, warnings) = tui_setup(log_warnings)?;
         return tui::run(config, theme, warnings).await;
@@ -428,6 +458,41 @@ fn list_checkpoints(clean: bool, force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blocking task can't be stopped, only waited for or left: a file
+    /// operation on a mount that has gone never returns.
+    #[test]
+    fn a_blocking_task_still_running_doesnt_hold_up_the_exit() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        // Dropped at the end of the test, which lets the thread go.
+        let (_release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let begun = std::time::Instant::now();
+
+        let output = on_a_runtime(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    // Not for ever, so that a runtime that does wait
+                    // fails the test rather than hanging it.
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(8));
+                });
+                // Started, so the runtime has it to wait for.
+                tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+                    .await
+                    .unwrap();
+                7
+            },
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap();
+
+        assert_eq!(output, 7);
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(5),
+            "waited {:?} for a task that never ends",
+            begun.elapsed()
+        );
+    }
 
     fn text(buf: Vec<u8>) -> String {
         String::from_utf8(buf).unwrap()

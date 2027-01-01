@@ -108,11 +108,13 @@ macro_rules! delegate_ftp_transport {
                 >,
             ) -> $crate::error::Result<()> {
                 self.begin_call().await?;
+                let origin = $crate::transport::origin_of(&self.session);
                 let result = $crate::transport::ftp_impl::ftp_upload(
                     &mut self.stream,
                     local_path,
                     remote_path,
                     progress,
+                    &origin,
                 )
                 .await;
                 self.settle(result)
@@ -127,12 +129,14 @@ macro_rules! delegate_ftp_transport {
                 >,
             ) -> $crate::error::Result<()> {
                 self.begin_call().await?;
+                let origin = $crate::transport::origin_of(&self.session);
                 let stream = $crate::transport::ftp_impl::live(&mut self.stream)?;
                 let result = $crate::transport::ftp_impl::ftp_upload_direct(
                     stream,
                     local_path,
                     remote_path,
                     progress,
+                    &origin,
                 )
                 .await;
                 self.settle(result)
@@ -969,9 +973,16 @@ pub async fn ftp_upload<T: TokioTlsStream + Send + 'static>(
     local_path: &Path,
     remote_path: &str,
     progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    origin: &str,
 ) -> Result<()> {
     // Guards `part` too: it is `remote_path` plus a literal suffix.
     check_ftp_path("stor", remote_path)?;
+
+    // Before the partial is stored: an earlier upload's replace may be
+    // about to rename the one already there. See `Replaces::wait_for`.
+    super::REPLACES
+        .wait_for(origin, remote_path, op_timeout())
+        .await?;
 
     // Stream into the remote partial (`remote_part_path`) and rename onto
     // the final name only on success, so an interrupted upload never leaves
@@ -981,7 +992,7 @@ pub async fn ftp_upload<T: TokioTlsStream + Send + 'static>(
     // clean it up.
     let part = super::remote_part_path(remote_path);
     ftp_store(live(slot)?, local_path, &part, remote_path, progress).await?;
-    rename_into_place_to_the_end(slot, part, remote_path).await
+    rename_into_place_to_the_end(slot, part, remote_path, origin).await
 }
 
 /// [`ftp_rename_into_place`], on a task of its own that owns the
@@ -996,19 +1007,26 @@ pub async fn ftp_upload<T: TokioTlsStream + Send + 'static>(
 /// The connection comes back into `slot` only if the caller is still there
 /// and every command on it was answered. Otherwise `slot` stays empty, and
 /// the transport reconnects before its next call.
+///
+/// `remote_path` on `origin` is recorded as being replaced from before the
+/// task starts until it is gone, which the next upload to that file waits
+/// for, and quitting does. See [`super::Replaces`].
 async fn rename_into_place_to_the_end<T: TokioTlsStream + Send + 'static>(
     slot: &mut Option<ImplAsyncFtpStream<T>>,
     part: String,
     remote_path: &str,
+    origin: &str,
 ) -> Result<()> {
     let mut stream = slot
         .take()
         .ok_or_else(|| BlinkError::disconnected("the connection is closed"))?;
     let remote = remote_path.to_string();
+    let in_flight = super::REPLACES.enter(origin, remote_path);
     let sequence = tokio::spawn(async move {
         let mut steps = ReplaceSteps {
             stream: &mut stream,
             lost: false,
+            in_flight,
         };
         let placed = ftp_rename_into_place(&mut steps, &part, &remote).await;
         let in_step = !steps.lost;
@@ -1032,6 +1050,8 @@ async fn rename_into_place_to_the_end<T: TokioTlsStream + Send + 'static>(
 struct ReplaceSteps<'a, T: TokioTlsStream + Send> {
     stream: &'a mut ImplAsyncFtpStream<T>,
     lost: bool,
+    /// Held for as long as the sequence's task lives.
+    in_flight: super::ReplaceInFlight,
 }
 
 impl<T: TokioTlsStream + Send> ReplaceSteps<'_, T> {
@@ -1074,8 +1094,14 @@ pub async fn ftp_upload_direct<T: TokioTlsStream + Send>(
     local_path: &Path,
     remote_path: &str,
     progress: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    origin: &str,
 ) -> Result<()> {
     check_ftp_path("stor", remote_path)?;
+    // A replace still running would rename its upload over this one, or
+    // find this one in its way.
+    super::REPLACES
+        .wait_for(origin, remote_path, op_timeout())
+        .await?;
     ftp_store(stream, local_path, remote_path, remote_path, progress).await
 }
 
@@ -1156,8 +1182,38 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
         // can be put back if the rename is refused again. See
         // `transport::remote_aside_path`.
         Ok(Some(_)) => {
+            steps.in_flight.may_move_aside(remote_path)?;
             let aside = super::remote_aside_path(remote_path);
-            match steps.rename(remote_path, &aside).await {
+            let mut moved = steps.rename(remote_path, &aside).await;
+            // The aside name is the same every time, so a file left under
+            // it (by a lost connection, or a DELE that failed) refused
+            // this move on every later attempt, and the file could never
+            // be replaced again. The listing shows `remote_path` is there,
+            // so what's aside is an older copy of a file being replaced
+            // anyway: clear it and move again. Not after a move that went
+            // unanswered: `steps` sends nothing more then.
+            let leftover = match &moved {
+                Ok(()) | Err(BlinkError::Disconnected(_)) => false,
+                Err(_) => match steps.metadata(&aside).await {
+                    Ok(entry) => entry.is_some(),
+                    Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+                    Err(_) => false,
+                },
+            };
+            if leftover {
+                match steps.delete(&aside).await {
+                    Ok(()) => moved = steps.rename(remote_path, &aside).await,
+                    Err(e @ BlinkError::Disconnected(_)) => return Err(e),
+                    // The name is one the user has never seen: say it.
+                    Err(e) => {
+                        return Err(BlinkError::transport(format!(
+                            "{refused}; {aside}, left by an earlier upload, is in the \
+                             way and can't be removed ({e})"
+                        )));
+                    }
+                }
+            }
+            match moved {
                 Ok(()) => {}
                 // Not a refusal: there is no telling whether it moved.
                 Err(e @ BlinkError::Disconnected(_)) => return Err(e),
@@ -1191,6 +1247,10 @@ async fn ftp_rename_into_place<T: TokioTlsStream + Send>(
         // once as it stands and its error says what is in the way.
         _ => {
             let aside = super::remote_aside_path(remote_path);
+            // A leftover under the aside name is not cleared here, as it
+            // is for a file the listing shows: with nothing known to be
+            // at `remote_path`, what is aside may be the only copy.
+            steps.in_flight.may_move_aside(remote_path)?;
             match steps.rename(remote_path, &aside).await {
                 Ok(()) => {}
                 Err(e @ BlinkError::Disconnected(_)) => return Err(e),
@@ -1746,8 +1806,8 @@ pub(crate) mod integration {
     /// RETR, as are `trickle` and `stall_next_data_after`, `report_size` by
     /// SIZE, `ignore_rest` by REST, `refuse_rnto_onto_existing` and
     /// `refuse_part_rnto` by RNTO, as is `slow_rnto`, `extra_list_lines`,
-    /// `unending_list_line` and `trickle_list` by LIST, `stall_dele` by
-    /// DELE, `garbled_size` and `garbled_mdtm` by SIZE and MDTM, and
+    /// `unending_list_line` and `trickle_list` by LIST, `stall_dele` and
+    /// `refuse_dele` by DELE, `garbled_size` and `garbled_mdtm` by SIZE and MDTM, and
     /// `oversized_greeting` before any command.
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
@@ -1849,6 +1909,8 @@ pub(crate) mod integration {
         pub extra_list_lines: Vec<String>,
         /// Never answer DELE.
         pub stall_dele: bool,
+        /// Refuse every DELE with `550`.
+        pub refuse_dele: bool,
         /// Answer SIZE with a `213` that carries no number.
         pub garbled_size: bool,
         /// Answer MDTM with a `213` that carries no time.
@@ -2320,6 +2382,9 @@ pub(crate) mod integration {
                     return Ok(());
                 }
                 "DELE" if faults.stall_dele => {}
+                "DELE" if faults.refuse_dele => {
+                    w.write_all(b"550 delete refused\r\n").await?;
+                }
                 "RNTO" => {
                     if let Some(pause) = faults.slow_rnto {
                         tokio::time::sleep(pause).await;
@@ -5052,6 +5117,202 @@ pub(crate) mod integration {
             "the replace to run to its end",
         )
         .await;
+    }
+
+    /// A cancelled upload's destination is free at once, but its replace
+    /// carries on over its own connection. The same file queued again used
+    /// to store its partial over the one that replace was about to rename,
+    /// and the two sequences of renames ran into each other: here the
+    /// first then found the second's upload in its place and couldn't put
+    /// the old file back, so it stayed aside.
+    #[tokio::test]
+    async fn an_upload_requeued_after_a_cancel_waits_for_the_replace_still_running() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            slow_rnto: Some(std::time::Duration::from_millis(150)),
+            ..Faults::default()
+        };
+        let (local, store, _connects, log, mut first) =
+            replacing_up_bin("requeue-replace", faults).await;
+        let mut second = FtpTransport::connect(&first.session().clone(), Some("pw"))
+            .await
+            .unwrap();
+        let again = local.with_file_name("again.bin");
+        std::fs::write(&again, b"newer").unwrap();
+        let aside = crate::transport::remote_aside_path("/up.bin");
+
+        let upload = tokio::spawn(async move { first.upload(&local, "/up.bin", None).await });
+        let moving_aside = format!("RNTO {aside}");
+        with_timeout(
+            async {
+                while !log.lock().await.contains(&moving_aside) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+            "the old file to be moved aside",
+        )
+        .await;
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+
+        with_timeout(second.upload(&again, "/up.bin", None), "the second upload")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"newer"[..]));
+        let left: Vec<&String> = files.keys().filter(|k| k.contains(".blink-")).collect();
+        assert!(left.is_empty(), "both replaces ran to their end: {left:?}");
+    }
+
+    /// The wait has the deadline every command has. Past it the upload
+    /// fails before it has stored anything over the partial the replace is
+    /// using.
+    #[tokio::test]
+    async fn an_upload_gives_up_on_a_replace_that_never_ends() {
+        let (local, _store, _connects, log, mut transport) =
+            replacing_up_bin("replace-never-ends", Faults::default()).await;
+        let origin = crate::transport::origin_of(transport.session());
+        let _replacing = crate::transport::REPLACES.enter(&origin, "/up.bin");
+
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let uploaded = with_timeout(transport.upload(&local, "/up.bin", None), "upload").await;
+        let direct = with_timeout(
+            transport.upload_direct(&local, "/up.bin", None),
+            "direct upload",
+        )
+        .await;
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        for err in [uploaded, direct].map(|r| r.expect_err("the file is still being replaced")) {
+            assert!(err.to_string().contains("still being replaced"), "{err}");
+        }
+        let issued = log.lock().await.clone();
+        assert!(
+            !issued.iter().any(|c| c.starts_with("STOR")),
+            "nothing is stored: {issued:?}"
+        );
+    }
+
+    /// The aside name is the same every time. One left behind (by a lost
+    /// connection, or a DELE that failed) refused the move aside, so on a
+    /// server whose RNTO won't overwrite that file could never be replaced
+    /// again, and the error didn't say what was in the way.
+    #[tokio::test]
+    async fn a_leftover_aside_file_doesnt_stop_a_file_being_replaced() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            ..Faults::default()
+        };
+        let (local, store, _connects, _log, mut transport) =
+            replacing_up_bin("aside-leftover", faults).await;
+        let aside = crate::transport::remote_aside_path("/up.bin");
+        store.lock().await.insert(aside.clone(), b"older".to_vec());
+
+        with_timeout(transport.upload(&local, "/up.bin", None), "upload")
+            .await
+            .unwrap();
+
+        let files = store.lock().await;
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"new"[..]));
+        assert!(!files.contains_key(&aside), "nothing is left aside");
+    }
+
+    /// Where it can't be cleared, the error says which file is in the way:
+    /// the name is one the user has never seen.
+    #[tokio::test]
+    async fn a_leftover_aside_file_that_cant_be_removed_is_named() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            refuse_dele: true,
+            ..Faults::default()
+        };
+        let (local, store, connects, _log, mut transport) =
+            replacing_up_bin("aside-leftover-stuck", faults).await;
+        let aside = crate::transport::remote_aside_path("/up.bin");
+        store.lock().await.insert(aside.clone(), b"older".to_vec());
+
+        let err = with_timeout(transport.upload(&local, "/up.bin", None), "upload")
+            .await
+            .expect_err("the aside name is taken");
+
+        assert!(err.to_string().contains(&aside), "{err}");
+        {
+            let files = store.lock().await;
+            assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"old"[..]));
+            assert_eq!(files.get(&aside).map(Vec::as_slice), Some(&b"older"[..]));
+        }
+        transport.list("/").await.unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "every command was answered, so the connection is kept"
+        );
+    }
+
+    /// A DELE of the leftover that gets no answer leaves the connection a
+    /// reply behind: nothing more is sent on it, least of all a rename.
+    #[tokio::test]
+    async fn nothing_follows_an_unanswered_delete_of_a_leftover_aside_file() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            stall_dele: true,
+            ..Faults::default()
+        };
+        let (local, store, _connects, log, mut transport) =
+            replacing_up_bin("aside-leftover-stall", faults).await;
+        let aside = crate::transport::remote_aside_path("/up.bin");
+        store.lock().await.insert(aside.clone(), b"older".to_vec());
+
+        super::OP_TIMEOUT.set(std::time::Duration::from_millis(300));
+        let uploaded = with_timeout(transport.upload(&local, "/up.bin", None), "upload").await;
+        super::OP_TIMEOUT.set(super::FTP_OP_TIMEOUT);
+
+        let err = uploaded.expect_err("the leftover could not be cleared");
+        assert!(
+            matches!(err, crate::error::BlinkError::Disconnected(_)),
+            "{err:?}"
+        );
+        let issued = log.lock().await.clone();
+        let dele = issued.iter().position(|c| c.starts_with("DELE")).unwrap();
+        assert_eq!(
+            issued.len(),
+            dele + 1,
+            "nothing follows the DELE: {issued:?}"
+        );
+        assert_eq!(
+            store.lock().await.get("/up.bin").map(Vec::as_slice),
+            Some(&b"old"[..])
+        );
+    }
+
+    /// The leftover is cleared only when the listing shows the file it was
+    /// a copy of is there. Where the listing can't be read, what is aside
+    /// may be the only copy.
+    #[tokio::test]
+    async fn a_leftover_aside_file_is_kept_when_the_listing_cant_show_the_file() {
+        let faults = Faults {
+            refuse_rnto_onto_existing: true,
+            deny_list: true,
+            ..Faults::default()
+        };
+        let (local, store, _connects, log, mut transport) =
+            replacing_up_bin("aside-leftover-unlisted", faults).await;
+        let aside = crate::transport::remote_aside_path("/up.bin");
+        store.lock().await.insert(aside.clone(), b"older".to_vec());
+
+        with_timeout(transport.upload(&local, "/up.bin", None), "upload")
+            .await
+            .expect_err("the rename is refused");
+
+        let issued = log.lock().await.clone();
+        assert!(
+            !issued.iter().any(|c| c.starts_with("DELE")),
+            "nothing is deleted on a guess: {issued:?}"
+        );
+        let files = store.lock().await;
+        assert_eq!(files.get("/up.bin").map(Vec::as_slice), Some(&b"old"[..]));
+        assert_eq!(files.get(&aside).map(Vec::as_slice), Some(&b"older"[..]));
     }
 
     /// A listing was read whole into memory whatever its size, so a server

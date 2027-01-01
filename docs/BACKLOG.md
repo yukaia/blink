@@ -83,8 +83,22 @@ it needs support there or a probe before crossterm starts.
 - Case folding is asked of the download folder, Unicode normalization is
   not: ext4 with casefold on Linux can still lose one of a composed and a
   decomposed spelling of a name.
-- The replace step of an upload runs to its end through a cancel, but not
-  through blink exiting.
+- The replace step of an upload runs to its end through a cancel, and
+  quitting gives it 5 seconds (`transport::EXIT_REPLACE_WAIT`). One that
+  takes longer, on a server slow to answer, is still cut off where it
+  stands, as is one under way when a second signal or a crash ends blink:
+  the old file may then be left beside its name, ending `.blink-old`.
+  blink says so when the wait runs out.
+- Only a replace that moves the old file aside is tracked on SFTP. A
+  single rename request on the wire when its upload is cancelled
+  (`posix-rename`, or the plain rename tried first) is not, so the same
+  file queued again doesn't wait for its answer. The request was sent
+  before the cancel and nothing follows it, so it would take a server
+  answering one connection's request after another's later ones to
+  matter.
+- A signal sent between the run loop ending and the terminal being
+  restored (while the dispatcher shuts down and checkpoints are written,
+  which is bounded) is still swallowed.
 
 ## Check pasting on a real Windows console
 
