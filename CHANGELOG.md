@@ -296,6 +296,47 @@ the git history for those.
   that first connect, data connections must present the same certificate;
   before, they were accepted whatever they presented.
 
+- **The FTP password stays out of the log file.** With `BLINK_LOG=trace`
+  and a log file set, the FTP library's own trace of each command reached
+  the file, `PASS <password>` included, on every connection. The log
+  writer now replaces the password with `<redacted>`; the rest of the
+  trace is kept.
+- **An SFTP upload over a file keeps that file's permissions.** The upload
+  is written beside the file and renamed over it, and nothing set its
+  mode, so a `0600` file came back with the server's default (usually
+  `0644`) and a script lost its exec bit. The mode is now set on the new
+  file before any data is written to it. A new file still takes the
+  server's default.
+- **A late answer about a symlink can't move the remote pane under an open
+  prompt.** Enter on a link asks the server what it points at. Answered
+  while a rename or new-folder prompt was open, it switched the pane to
+  the linked folder, and the rename or folder was then made there. The
+  answer is now followed only at the file list; otherwise the log says the
+  link was not opened.
+- **An FTP rename can't silently replace a file the listing couldn't
+  read.** The check for a file already under the new name read the
+  folder's listing, and a line it couldn't parse (a group name with a
+  space, say) counted as no file. Such a rename is now refused.
+- **A server can't fill memory with one directory listing.** A listing was
+  read until the server ended it, with no limit, over SFTP and FTP alike.
+  Past 64 MiB it is now refused. An FTP listing is also timed by how long
+  the server stays quiet, not in total, so a large one that keeps arriving
+  no longer fails at 60 seconds.
+- **An image can't make its decoder use more memory than the preview
+  limit.** The 512 MiB limit counted only the decoded pixels; a
+  progressive JPEG or a WebP needed up to three times that. An image is
+  now refused before decoding when the pixels and the decoder's own
+  buffers together pass the limit, and only one image is decoded at a
+  time.
+- **A cancelled connect's result can't be taken by a password session
+  picked next**, when both keys were typed ahead of the result. Cancelling
+  now makes any result already on its way stale.
+- **The file recording a download in progress** (`.blink-part.meta`, which
+  holds the user, host and remote path) is created readable by its owner
+  alone on Unix.
+- **The text of a private-key file is wiped from memory** once the key is
+  loaded.
+
 ### Fixed
 
 - **Large folders no longer freeze the interface.** Refreshing one with
@@ -1020,6 +1061,54 @@ the git history for those.
   error" or "padding error" instead of asking again, and an encrypted
   PKCS#8 key (`BEGIN ENCRYPTED PRIVATE KEY`) never asked at all. blink now
   tells these apart by russh's error type rather than its message text.
+
+- **An SFTP upload fails when the server reports an error at the end.** A
+  failure from `fsync` or closing the file was ignored, and the new file
+  renamed into place as if stored. The old file is now left as it was.
+- **Replacing a file on a server whose rename won't overwrite** (SFTP
+  without `posix-rename`, many FTP servers):
+  - Cancelling part way no longer leaves the old file moved aside with
+    nothing under its name. Once started, the replace runs to its end.
+  - A `.blink-old` file left by an earlier attempt no longer stops that
+    name being replaced ever again (SFTP).
+- **An FTP connection is not used again after a command went unanswered**
+  in three more places: creating a folder after a listing timed out, and
+  two ends of an upload's replace step. A late reply was read as the
+  answer to a later command.
+- **An FTP download carries on when the server's size or time reply can't
+  be read**, with that value unknown. It failed as a lost connection.
+- **A session file you named yourself is saved back to that file.** blink
+  saved every session as `<name>-<8 hex>.ini`, so `t` on a session in
+  `production.ini` failed, a file whose name and `name =` differed gained
+  a second session on any save, and a symlinked file was replaced by a
+  plain one. Renaming such a session changes its `name =` and leaves the
+  file where it is. Sessions blink names are saved as before.
+- **A setting that wouldn't read back as itself is not saved.** Choosing a
+  theme whose file name starts with a quote wrote a `config.ini` or
+  session file that no longer loaded, or that lost the settings after it.
+  The save is now refused, and the log says why.
+- **A form feed or vertical tab in a session's values is refused**, since
+  the file would not give it back.
+- **Finished transfers are recorded when due**, not only when the next one
+  starts or ends. During one long transfer, files finished just before it
+  stayed unrecorded, and a crash redid them on resume.
+- **Downloading `README` and `readme` into a folder that ignores case**
+  (FAT, exFAT, NTFS or SMB on Linux) skips the second, by name. Both were
+  written and one was lost. blink now asks the folder itself, so a
+  case-sensitive volume on macOS no longer has the second skipped.
+- **A transfer cancelled as it finishes is reported once**, as cancelled
+  or as complete, not as both.
+- **`kill -INT` and `kill -QUIT` end blink cleanly**, as SIGTERM and
+  SIGHUP do.
+- **Windows: a paste longer than 4,096 characters stays a paste to its
+  last key.** A trailing newline could arrive as Enter and submit the
+  prompt.
+- **An overwrite question waiting behind a host-key prompt opens when that
+  prompt times out**, not after the next key.
+- **Long names with emoji are shortened to fit.** Some came out wider than
+  their column, with the middle repeated.
+- **A warning about the config folder's permissions is given once**, not
+  on every write, where the folder's mode can't be changed.
 
 ### Dependencies
 
