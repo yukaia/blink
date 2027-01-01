@@ -195,15 +195,159 @@ const FALLBACK_CELL: CellSize = CellSize {
 /// Sixel draws in bands of this many pixel rows, and a band is drawn whole.
 const SIXEL_BAND: u32 = 6;
 
-/// Hard cap on bytes the image decoder may allocate, checked against the
-/// size the header declares before any pixel buffer exists.
+/// Cap on the memory decoding an image is let to take: the decoded pixels
+/// plus what its decoder holds while it works, both worked out from the
+/// file's headers before any pixel buffer exists. An image over it is
+/// refused undecoded.
+///
+/// The pixels are exact. The decoder's share is exact where the decoder
+/// counts it itself (PNG and GIF, which are handed this as `max_alloc`) and
+/// an upper estimate from [`codec_bytes`] where it doesn't: JPEG's decoder
+/// checks only dimensions, and WebP's nothing. Not counted: the file
+/// itself, which the fetch limit bounds, and of which the JPEG decoder
+/// takes a copy.
 ///
 /// This is the only bound on an image's dimensions: any width and height
 /// that decode within it are shown, scaled down to fit the panel. 512 MiB
-/// holds about 170 megapixels at 8-bit RGB (a 48 MP phone photo is
-/// 144 MiB) or 130 at RGBA. The buffer lives only while the image is
-/// scaled, on a blocking thread, and is freed before anything is drawn.
+/// holds about 170 megapixels of 8-bit RGB as PNG or baseline JPEG (a
+/// 48 MP phone photo is 144 MiB), 130 at RGBA, and 57 as progressive JPEG,
+/// whose decoder keeps twice the pixels again in coefficients. The memory
+/// is held only while the image is scaled, on a blocking thread, by one
+/// image at a time, and is freed before anything is drawn.
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// Bytes the decoder for `format` holds while it works, on top of the
+/// decoded pixels, for a `width` x `height` image in `file`: an upper
+/// estimate from the file's first headers, read off the decoders' sources
+/// (zune-jpeg 0.5, image-webp 0.2).
+///
+/// PNG and GIF are charged nothing: those decoders count their buffers
+/// against `max_alloc` themselves, and keep rows, not images.
+fn codec_bytes(format: Option<ImageFormat>, file: &[u8], width: u32, height: u32) -> u64 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    match format {
+        Some(ImageFormat::Jpeg) => {
+            // Coefficients are kept in whole 8x8 blocks, in whole MCUs of up
+            // to 4x4 blocks: under 32 more than the image each way. A
+            // subsampled component has fewer, never more.
+            let per_component = (w + 31) * (h + 31);
+            match jpeg_frame(file) {
+                // Baseline or extended sequential with every component in
+                // the first scan: each row of MCUs is turned into pixels as
+                // it is read, and only that row is held.
+                Some(JpegFrame {
+                    sof: 0xC0 | 0xC1 | 0xC9,
+                    components,
+                    first_scan_components,
+                }) if first_scan_components == components => 0,
+                // Progressive: every coefficient of every component is held
+                // until the last scan, as an `i16`, with a `u64` mask per
+                // 64-coefficient block: 2 + 8/64 bytes each, so 17/8. For
+                // three components that is 6.4 bytes a pixel beside the 3
+                // decoded: a 13000 x 13000 file needs 1.5 GiB, not 483 MiB.
+                Some(JpegFrame {
+                    sof: 0xC2 | 0xCA,
+                    components,
+                    ..
+                }) => per_component * u64::from(components) * 17 / 8,
+                // Sequential with its components in separate scans: all
+                // held as above, but as `i32`. Lossless frames are costed
+                // the same, for want of a closer figure.
+                Some(JpegFrame { components, .. }) => per_component * u64::from(components) * 4,
+                // Headers this can't follow: the costliest kind, in the
+                // four components a JPEG has at most.
+                None => per_component * 4 * 4,
+            }
+        }
+        Some(ImageFormat::WebP) => {
+            // Lossy planes are whole 16x16 macroblocks.
+            let pixels = (w + 15) * (h + 15);
+            // Bytes a pixel, rounded up, by what the file's first chunk
+            // says it is:
+            //
+            // - lossy: Y, U and V planes, 1 + 1/4 + 1/4, and a record per
+            //   macroblock: 2.
+            // - lossless: decoded as RGBA, 4, which is a copy beside the
+            //   pixels when they are RGB, plus transform and entropy images
+            //   at a sixteenth of that each: 5.
+            // - extended, a still: one of the two above, 5, unless it has
+            //   alpha. Then a lossy image's alpha plane may be stored
+            //   lossless and is decoded as RGBA, 4.75, to take one channel
+            //   from, 1, on top of the lossy 1.6: 8.
+            // - animated: the costliest still frame, 8, drawn onto an RGBA
+            //   canvas, 4: 12. Assumed too for a file this can't place.
+            //
+            // A lossy frame is decoded at the size its own header gives,
+            // whatever this file's says, and compared afterwards. That
+            // header can't declare more than 16383 x 16383, 403 MiB of
+            // planes, itself within the cap.
+            const ALPHA: u8 = 0x10;
+            const ANIMATION: u8 = 0x02;
+            let per_pixel =
+                match (file.get(12..16), file.get(20)) {
+                    (Some(b"VP8 "), _) => 2,
+                    (Some(b"VP8L"), _) => 5,
+                    (Some(b"VP8X"), Some(flags)) if flags & ANIMATION == 0 => {
+                        if flags & ALPHA == 0 { 5 } else { 8 }
+                    }
+                    _ => 12,
+                };
+            pixels * per_pixel
+        }
+        _ => 0,
+    }
+}
+
+/// What [`codec_bytes`] needs to know of a JPEG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JpegFrame {
+    /// The frame header's marker: which kind of JPEG this is.
+    sof: u8,
+    /// Components the frame declares.
+    components: u8,
+    /// Components the first scan carries.
+    first_scan_components: u8,
+}
+
+/// Read a JPEG's segments up to its first scan. `None` for anything not
+/// plainly well formed (a second frame header, bytes between segments, a
+/// marker that has no place there): the decoder is more forgiving, and what
+/// it would make of such a file is not second-guessed here.
+fn jpeg_frame(file: &[u8]) -> Option<JpegFrame> {
+    let mut rest = file.strip_prefix(&[0xFF, 0xD8])?;
+    let mut frame = None;
+    loop {
+        // A marker is 0xFF, perhaps repeated as fill, and a code.
+        let code_at = rest.iter().position(|&b| b != 0xFF).filter(|&at| at > 0)?;
+        let code = rest[code_at];
+        let segment = &rest[code_at + 1..];
+        // The length counts its own two bytes.
+        let len = usize::from(u16::from_be_bytes([*segment.first()?, *segment.get(1)?]));
+        let body = segment.get(2..len)?;
+        match code {
+            // Frame headers: all of 0xC0..=0xCF but three other markers.
+            0xC0..=0xCF if !matches!(code, 0xC4 | 0xC8 | 0xCC) => {
+                if frame.is_some() {
+                    return None;
+                }
+                // Precision, height, width, then the component count.
+                frame = Some((code, *body.get(5)?));
+            }
+            0xDA => {
+                let (sof, components) = frame?;
+                return Some(JpegFrame {
+                    sof,
+                    components,
+                    first_scan_components: *body.first()?,
+                });
+            }
+            // Stuffing, and markers with no length: none belongs here.
+            0x00 | 0x01 | 0xD0..=0xD9 => return None,
+            _ => {}
+        }
+        rest = &segment[len..];
+    }
+}
 
 /// Query the terminal for cell pixel dimensions.
 ///
@@ -273,9 +417,10 @@ fn scale_for_cells(
 
     // Use ImageReader with an explicit allocation limit so a hostile image
     // cannot OOM us: a highly-compressed PNG declaring 20k × 20k would
-    // otherwise allocate 1.6 GB inside the decoder. `total_bytes` below
-    // refuses it from the header; `max_alloc` covers what decoders allocate
-    // on the way.
+    // otherwise allocate 1.6 GB inside the decoder. The sum below refuses
+    // it from the header; `max_alloc` covers what the PNG and GIF decoders
+    // allocate on the way, and `codec_bytes` stands in for the decoders
+    // that ignore it.
     let mut reader = ImageReader::new(Cursor::new(image_bytes))
         .with_guessed_format()
         .map_err(|e| PreviewError::Decode(e.to_string()))?;
@@ -292,9 +437,16 @@ fn scale_for_cells(
     };
     // Through the decoder rather than `decode()`, which would not say how
     // the image is meant to be turned. `decode()` also checked the whole
-    // buffer against `max_alloc`; that check is made here instead.
+    // buffer against `max_alloc`; that check is made here instead, with
+    // the decoder's own working memory added.
+    let format = reader.format();
     let mut decoder = reader.into_decoder().map_err(decode_error)?;
-    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+    let (width, height) = decoder.dimensions();
+    let needed =
+        decoder
+            .total_bytes()
+            .saturating_add(codec_bytes(format, image_bytes, width, height));
+    if needed > MAX_IMAGE_ALLOC {
         return Err(PreviewError::TooLarge);
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
@@ -1140,6 +1292,232 @@ mod tests {
             "{:?}",
             err.err()
         );
+    }
+
+    // -- what the codecs keep beside the pixels ----------------------------
+    //
+    // The cap was checked against the decoded pixels alone, and of the
+    // decoders only PNG's and GIF's count their own buffers against the
+    // limit they are given. A 13000 x 13000 progressive JPEG decodes to
+    // 483 MiB, under the cap, while its decoder holds another 1 GiB of
+    // coefficients: 1.5 GiB for one press of `v`, from a file that fits the
+    // fetch limit.
+
+    /// A JPEG's headers up to its first scan: a frame of kind `sof` (0xC0
+    /// baseline, 0xC2 progressive) declaring `w` x `h` in `components`
+    /// components, and a scan carrying `scan_components` of them.
+    fn jpeg_headers(sof: u8, w: u16, h: u16, components: u8, scan_components: u8) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        // An application segment first, as real files have, to be skipped.
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0, 4, b'x', b'y']);
+        jpeg.extend_from_slice(&[0xFF, sof]);
+        jpeg.extend_from_slice(&(8 + 3 * u16::from(components)).to_be_bytes());
+        jpeg.push(8);
+        jpeg.extend_from_slice(&h.to_be_bytes());
+        jpeg.extend_from_slice(&w.to_be_bytes());
+        jpeg.push(components);
+        for id in 1..=components {
+            jpeg.extend_from_slice(&[id, 0x11, 0]);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        jpeg.extend_from_slice(&(6 + 2 * u16::from(scan_components)).to_be_bytes());
+        jpeg.push(scan_components);
+        for id in 1..=scan_components {
+            jpeg.extend_from_slice(&[id, 0]);
+        }
+        jpeg.extend_from_slice(&[0, 63, 0]);
+        jpeg
+    }
+
+    #[test]
+    fn a_jpegs_frame_and_first_scan_are_read_from_its_headers() {
+        assert_eq!(
+            jpeg_frame(&jpeg_headers(0xC2, 13_000, 13_000, 3, 1)),
+            Some(JpegFrame {
+                sof: 0xC2,
+                components: 3,
+                first_scan_components: 1,
+            }),
+        );
+        assert_eq!(
+            jpeg_frame(&jpeg_headers(0xC0, 640, 480, 3, 3)),
+            Some(JpegFrame {
+                sof: 0xC0,
+                components: 3,
+                first_scan_components: 3,
+            }),
+        );
+    }
+
+    /// Headers this reading can't follow are not guessed at: the caller
+    /// then assumes the costliest kind.
+    #[test]
+    fn jpeg_headers_that_cannot_be_followed_give_no_frame() {
+        let good = jpeg_headers(0xC0, 640, 480, 3, 3);
+        assert_eq!(jpeg_frame(b"not a jpeg"), None);
+        assert_eq!(jpeg_frame(&good[..good.len() - 12]), None, "cut short");
+
+        let mut two_frames = jpeg_headers(0xC0, 640, 480, 3, 3);
+        let frame = two_frames[8..27].to_vec();
+        assert_eq!(frame[..2], [0xFF, 0xC0]);
+        two_frames.splice(8..8, frame);
+        assert_eq!(jpeg_frame(&two_frames), None, "two frames");
+
+        let mut junk = jpeg_headers(0xC0, 640, 480, 3, 3);
+        junk.splice(2..2, [0x00, 0x00]);
+        assert_eq!(jpeg_frame(&junk), None, "bytes between segments");
+    }
+
+    /// One component's coefficients for a `w` x `h` JPEG, as the decoder
+    /// counts them: whole blocks, so a little over one per pixel.
+    fn padded(w: u64, h: u64) -> u64 {
+        (w + 31) * (h + 31)
+    }
+
+    #[test]
+    fn a_jpeg_is_charged_for_the_coefficients_its_decoder_keeps() {
+        let charge = |file: &[u8]| codec_bytes(Some(ImageFormat::Jpeg), file, 1000, 500);
+        let one = padded(1000, 500);
+        assert_eq!(
+            charge(&jpeg_headers(0xC0, 1000, 500, 3, 3)),
+            0,
+            "baseline in one scan is decoded a row of blocks at a time",
+        );
+        assert_eq!(
+            charge(&jpeg_headers(0xC2, 1000, 500, 3, 1)),
+            one * 3 * 17 / 8,
+            "progressive: 16 bits a coefficient and a bit of mask",
+        );
+        assert_eq!(
+            charge(&jpeg_headers(0xC0, 1000, 500, 3, 1)),
+            one * 3 * 4,
+            "baseline over several scans: 32 bits a coefficient",
+        );
+        assert_eq!(
+            charge(b"\xFF\xD8 headers that can't be followed"),
+            one * 4 * 4,
+            "unknown: the costliest kind, in the most components",
+        );
+    }
+
+    /// The bytes an image of this format, size and channel count is taken
+    /// to need, as `scale_for_cells` adds them up.
+    fn needed(format: ImageFormat, file: &[u8], w: u32, h: u32, channels: u64) -> u64 {
+        u64::from(w) * u64::from(h) * channels + codec_bytes(Some(format), file, w, h)
+    }
+
+    /// What the charge must not cost: a 48 MP phone photo, 144 MiB of
+    /// pixels, is shown whichever way it was encoded.
+    #[test]
+    fn a_48_megapixel_photo_fits_as_baseline_or_progressive_jpeg() {
+        for sof in [0xC0, 0xC2] {
+            let file = jpeg_headers(sof, 8000, 6000, 3, 3);
+            let bytes = needed(ImageFormat::Jpeg, &file, 8000, 6000, 3);
+            assert!(bytes <= MAX_IMAGE_ALLOC, "{sof:#x}: {bytes}");
+        }
+    }
+
+    /// A real, tiny JPEG with its frame header rewritten to declare `w` x
+    /// `h`, and to be progressive when asked: enough for the decoder to
+    /// report that size, as a hostile file's headers would.
+    fn jpeg_declaring(w: u16, h: u16, progressive: bool) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([200, 30, 30]));
+        let mut jpeg = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        let sof = jpeg
+            .windows(4)
+            .position(|w| w == [0xFF, 0xC0, 0, 17])
+            .expect("a baseline frame header for three components");
+        if progressive {
+            jpeg[sof + 1] = 0xC2;
+        }
+        jpeg[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+        jpeg
+    }
+
+    #[test]
+    fn a_progressive_jpeg_whose_coefficients_would_not_fit_is_refused_unread() {
+        // 483 MiB of pixels, within the cap; 1 GiB more of coefficients.
+        let jpeg = jpeg_declaring(13_000, 13_000, true);
+        const { assert!(13_000u64 * 13_000 * 3 <= MAX_IMAGE_ALLOC) };
+        let err = scale_for_cells(&jpeg, 0, 0, 10, 10, CELL);
+        assert!(
+            matches!(err, Err(PreviewError::TooLarge)),
+            "{:?}",
+            err.err()
+        );
+    }
+
+    /// The same headers as baseline are not refused for size: decoding
+    /// needs little beyond the pixels. (Not decoded here, which would
+    /// take the 483 MiB.)
+    #[test]
+    fn a_baseline_jpeg_of_the_same_size_is_within_the_cap() {
+        let jpeg = jpeg_declaring(13_000, 13_000, false);
+        assert!(needed(ImageFormat::Jpeg, &jpeg, 13_000, 13_000, 3) <= MAX_IMAGE_ALLOC);
+    }
+
+    /// A WebP file holding only the header of a lossless image, `w` x `h`.
+    fn lossless_webp_header_only(w: u32, h: u32, alpha: bool) -> Vec<u8> {
+        let header = (w - 1) | ((h - 1) << 14) | (u32::from(alpha) << 28);
+        let mut chunk = vec![0x2F];
+        chunk.extend_from_slice(&header.to_le_bytes());
+        chunk.push(0); // chunks are padded to an even length
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&(4 + 8 + chunk.len() as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&5u32.to_le_bytes());
+        webp.extend_from_slice(&chunk);
+        webp
+    }
+
+    /// An extended WebP's first twenty-one bytes: enough to tell its kind.
+    fn extended_webp_start(flags: u8) -> Vec<u8> {
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.push(flags);
+        webp
+    }
+
+    #[test]
+    fn a_webp_is_charged_by_what_its_kind_of_decoding_keeps() {
+        let charge = |file: &[u8]| codec_bytes(Some(ImageFormat::WebP), file, 1000, 500);
+        let px = (1000 + 15) * (500 + 15);
+        assert_eq!(charge(b"RIFF\0\0\0\0WEBPVP8 "), px * 2, "lossy");
+        assert_eq!(
+            charge(&lossless_webp_header_only(1000, 500, false)),
+            px * 5,
+            "lossless"
+        );
+        assert_eq!(charge(&extended_webp_start(0x08)), px * 5, "with EXIF");
+        assert_eq!(charge(&extended_webp_start(0x10)), px * 8, "with alpha");
+        assert_eq!(charge(&extended_webp_start(0x02)), px * 12, "animated");
+        assert_eq!(charge(b"RIFF\0\0\0\0WEBP????"), px * 12, "unknown");
+    }
+
+    #[test]
+    fn a_lossless_webp_whose_working_copy_would_not_fit_is_refused_unread() {
+        // 286 MiB of RGB pixels, within the cap; decoded through an RGBA
+        // copy of 381 MiB more.
+        let webp = lossless_webp_header_only(10_000, 10_000, false);
+        let err = scale_for_cells(&webp, 0, 0, 10, 10, CELL);
+        assert!(
+            matches!(err, Err(PreviewError::TooLarge)),
+            "{:?}",
+            err.err()
+        );
+    }
+
+    /// PNG and GIF decoders hold themselves to the limit they are given,
+    /// so nothing is added for them.
+    #[test]
+    fn png_and_gif_are_charged_nothing_beyond_their_pixels() {
+        for format in [ImageFormat::Png, ImageFormat::Gif] {
+            assert_eq!(codec_bytes(Some(format), b"", 20_000, 20_000), 0);
+        }
     }
 
     fn crc32(bytes: &[u8]) -> u32 {

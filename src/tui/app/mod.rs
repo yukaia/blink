@@ -407,7 +407,7 @@ pub struct App {
     /// fetch holds the browsing connection's lock until it ends, and every
     /// remote action waits on that lock.
     view_task: Option<tokio::task::AbortHandle>,
-    /// Which connect attempt is current, counting each one started. A
+    /// Which connect attempt is current, moved on by each start and cancel. A
     /// connect's result carries its number, and one from an attempt since
     /// cancelled or replaced is dropped.
     connect_attempt: u64,
@@ -658,9 +658,12 @@ impl App {
         // Cleanup, however the loop ended: a terminal error returned
         // straight past it, and marks the checkpoint debounce held back
         // were lost, their jobs transferred again on resume. Stop the
-        // dispatcher loop; in-flight workers are orphaned and run to
-        // completion against the runtime tear-down — we don't await them
-        // here. The cached password is dropped along with self.
+        // dispatcher loop; in-flight workers are orphaned and run on
+        // until the runtime is torn down — we don't await them here. The
+        // one thing of theirs that is waited for is a file being replaced
+        // on the server, once the terminal is restored: see
+        // `tui::finish_replaces`. The cached password is dropped along
+        // with self.
         if let Some(d) = self.dispatcher.take() {
             d.shutdown().await;
         }
@@ -709,15 +712,22 @@ impl App {
                 }
             }
 
-            // A folder made private by whatever that event touched — the
-            // first `t` creating `themes/`, say — is said now, not next launch.
-            self.drain_path_notices();
-            self.close_answerless_prompt();
+            self.after_event();
 
             if self.should_quit {
                 return Ok(());
             }
         }
+    }
+
+    /// What every turn of the run loop does after its event, whatever the
+    /// event was — a tick at the least, so at least ten times a second.
+    fn after_event(&mut self) {
+        // A folder made private by whatever that event touched — the
+        // first `t` creating `themes/`, say — is said now, not next launch.
+        self.drain_path_notices();
+        self.close_answerless_prompt();
+        self.write_due_checkpoints();
     }
 
     /// Close a host-key prompt on screen whose connection is gone — its
@@ -744,6 +754,9 @@ impl App {
                  is gone (its transfer was cancelled, or the prompt timed out)"
             ),
         );
+        // A question that waited behind it opens now. Left for the next key
+        // to open, that key first ran as a command on the main view.
+        self.open_waiting_prompt();
     }
 
     /// Move [`crate::paths::take_notices`] into the log: a config folder
@@ -968,7 +981,9 @@ impl App {
                         } else {
                             // Raised during the initial connect: nothing was
                             // established, so there is nothing to tear down
-                            // and nothing to report as a disconnect.
+                            // and nothing to report as a disconnect. The
+                            // attempt is over, though, as on Esc.
+                            self.cancel_connect();
                             self.pending_session = None;
                             self.screen = Screen::SessionSelect;
                         }
@@ -1213,6 +1228,11 @@ impl App {
     /// asked for and then ignored.
     pub(super) fn begin_connect(&mut self, session: Session) {
         if session.needs_password() {
+            // Whatever attempt came before is over, however it was left:
+            // its result must not find this session pending and be taken
+            // for it while the password prompt is up. (`start_connect`
+            // sees to the same below.)
+            self.cancel_connect();
             self.pending_session = Some(session);
             self.password_input.zeroize();
             self.screen = Screen::PasswordPrompt;
@@ -1223,12 +1243,18 @@ impl App {
         }
     }
 
-    /// Stop the connect in flight, if any: it sends no result, and a
+    /// Stop the connect in flight, if any: it sends no more results, and a
     /// host-key prompt it had open finds its answer channel closed.
+    ///
+    /// A result it had already sent may be queued behind the key that
+    /// cancelled it, where aborting the task can't reach. So the attempt
+    /// number moves on as well, and that result is stale to whatever
+    /// session is pending when it is read.
     pub(super) fn cancel_connect(&mut self) {
         if let Some(task) = self.connect_task.take() {
             task.abort();
         }
+        self.connect_attempt += 1;
     }
 
     /// Spawn a connect task. The result lands as `AppEvent::Connected` /
@@ -1236,8 +1262,8 @@ impl App {
     /// numbered with this attempt, and is processed by
     /// [`Self::handle_app_event`]. One still in flight is stopped first.
     fn start_connect(&mut self, session: Session, password: Option<zeroize::Zeroizing<String>>) {
+        // Which also moves the attempt number on, to this attempt's.
         self.cancel_connect();
-        self.connect_attempt += 1;
         let attempt = self.connect_attempt;
         self.push_log(
             LogLevel::Info,
@@ -2018,6 +2044,27 @@ mod tests {
         assert!(a.pending_overwrite.is_some());
     }
 
+    /// The overwrite question a self-closing host-key prompt was holding
+    /// off opens as that prompt closes. Left for the next key to open, that
+    /// key ran first as a command on the main view.
+    #[test]
+    fn a_waiting_overwrite_question_opens_as_an_answerless_prompt_closes() {
+        let mut a = app_with_manager();
+        a.screen = Screen::Main;
+        let (ev, rx) = host_key_event();
+        a.handle_app_event(ev);
+        assert_eq!(a.screen, Screen::ConfirmHostKey);
+        a.handle_app_event(conflicting_walk(&a));
+        assert_eq!(a.screen, Screen::ConfirmHostKey, "one prompt at a time");
+        drop(rx); // the connection that asked is gone
+
+        a.close_answerless_prompt();
+
+        assert_eq!(a.screen, Screen::ConfirmOverwrite);
+        assert!(a.pending_overwrite.is_some());
+        assert!(a.prompt_arming(), "a key on its way is not its answer");
+    }
+
     /// Over the viewer or help, the prompt took their place as the screen to
     /// return to, and Esc from either then returned to itself, for good.
     #[test]
@@ -2567,7 +2614,7 @@ mod tests {
         assert_eq!(last_log(&a), "disconnected from me@[::1]:1");
     }
 
-    /// SIGTERM and SIGHUP end the loop as a quit does, with no prompt, so
+    /// A signal to stop ends the loop as a quit does, with no prompt, so
     /// its cleanup runs.
     #[tokio::test]
     async fn a_stop_signal_ends_the_loop() {
@@ -3738,6 +3785,70 @@ mod tests {
         );
     }
 
+    /// A held-back mark used to be written only by the next mark. With
+    /// small files done inside the window and then one long transfer, there
+    /// was none for as long as that took: killed meanwhile, blink took the
+    /// finished files for unfinished and transferred them again, over
+    /// whatever was there by then. The run loop writes it once it is due.
+    #[tokio::test]
+    async fn a_held_back_mark_is_written_once_due_though_no_mark_follows() {
+        let (mut a, _cleanup) = checkpoint_app("due-with-no-event");
+        a.dispatch_plan(vec![download(0), download(1)], CheckpointKind::Download);
+        let ids = batch_ids(&a);
+        finish(&mut a, ids[0], None);
+        let done_on_disk = |a: &App| {
+            let s = a.current_session.as_ref().unwrap();
+            let origin = crate::transport::origin_of(s);
+            crate::checkpoint::Checkpoint::load(&s.name, &origin, CheckpointKind::Download)
+                .unwrap()
+                .unwrap()
+                .done_count()
+        };
+
+        a.after_event();
+        assert_eq!(done_on_disk(&a), 0, "inside the window, it is still held");
+
+        a.active_checkpoints
+            .get_mut(&CheckpointKind::Download)
+            .unwrap()
+            .age_last_write(std::time::Duration::from_secs(1));
+        a.after_event();
+        assert_eq!(done_on_disk(&a), 1);
+        assert!(!a.active_checkpoints[&CheckpointKind::Download].is_dirty());
+    }
+
+    /// A batch with a failure keeps its checkpoint, and when its last job
+    /// completes inside the window that mark was held back with nothing to
+    /// follow it. The batch ending writes it.
+    #[tokio::test]
+    async fn a_batch_ending_on_a_completion_writes_the_marks_held_back() {
+        let (mut a, _cleanup) = checkpoint_app("batch-end");
+        a.dispatch_plan(
+            vec![download(0), download(1), download(2)],
+            CheckpointKind::Download,
+        );
+        let ids = batch_ids(&a);
+        finish(&mut a, ids[0], Some("disk full"));
+        finish(&mut a, ids[1], None);
+        assert!(
+            a.active_checkpoints[&CheckpointKind::Download].is_dirty(),
+            "mid-batch, a completion is still coalesced",
+        );
+
+        finish(&mut a, ids[2], None);
+
+        assert!(!a.active_checkpoints[&CheckpointKind::Download].is_dirty());
+        let s = a.current_session.as_ref().unwrap();
+        let on_disk = crate::checkpoint::Checkpoint::load(
+            &s.name,
+            &crate::transport::origin_of(s),
+            CheckpointKind::Download,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(on_disk.done_count(), 2);
+    }
+
     /// Each failure used to write the whole checkpoint, on this thread: a
     /// large batch on a full disk froze the interface.
     #[tokio::test]
@@ -4469,6 +4580,70 @@ mod tests {
         assert_eq!(a.local.all_rows().len(), rows, "another folder's listing");
     }
 
+    /// A link's answer can arrive after the user opened a form over the
+    /// file list. Followed then, it moved the remote pane under the form,
+    /// and the rename or new folder was sent in the linked folder. It is
+    /// dropped, and said: the user did ask for the link.
+    #[tokio::test]
+    async fn a_link_answered_under_a_prompt_does_not_move_the_pane() {
+        for screen in [
+            Screen::Rename,
+            Screen::Mkdir,
+            Screen::SaveSession,
+            Screen::ConfirmDelete,
+            Screen::Help,
+            Screen::Viewer,
+        ] {
+            for (is_dir, download) in [(true, false), (false, true)] {
+                let mut a = app_on_main(0);
+                a.remote.path = "/here".into();
+                a.transport = Some(Arc::new(tokio::sync::Mutex::new(Box::new(
+                    crate::transport::mock::MockTransport::new(),
+                )
+                    as Box<dyn crate::transport::Transport>)));
+                a.transfer_manager = Some(TransferManager::new(1).0);
+                a.screen = screen.clone();
+
+                a.handle_app_event(AppEvent::LinkResolved {
+                    connection: a.connection,
+                    dir: "/here".into(),
+                    name: "link".into(),
+                    is_dir,
+                    download,
+                });
+
+                assert_eq!(a.remote.path, "/here", "{screen:?}");
+                assert!(a.remote_listing.is_none(), "{screen:?}: nothing listed");
+                assert!(!logged(&a, "preparing"), "{screen:?}: nothing fetched");
+                assert_eq!(a.screen, screen);
+                assert!(
+                    logged(&a, "`link` was not opened: its answer arrived"),
+                    "{screen:?}: {:?}",
+                    a.log
+                );
+            }
+        }
+    }
+
+    /// At the file list, the answer is followed as before.
+    #[tokio::test]
+    async fn a_link_to_a_folder_answered_at_the_file_list_opens_it() {
+        let mut a = app_on_main(0);
+        a.remote.path = "/here".into();
+        a.transport = Some(Arc::new(tokio::sync::Mutex::new(Box::new(
+            crate::transport::mock::MockTransport::new(),
+        )
+            as Box<dyn crate::transport::Transport>)));
+        a.handle_app_event(AppEvent::LinkResolved {
+            connection: a.connection,
+            dir: "/here".into(),
+            name: "link".into(),
+            is_dir: true,
+            download: false,
+        });
+        assert_eq!(a.remote.path, "/here/link");
+    }
+
     /// The user cancelled before the connect resolved: its transport is
     /// dropped, not taken for a connection.
     #[tokio::test]
@@ -4496,6 +4671,58 @@ mod tests {
         a.screen = Screen::SessionSelect;
         a.handle_app_event(AppEvent::ConnectKeyNeedsPassphrase { attempt: 2 });
         assert_eq!(a.screen, Screen::SessionSelect);
+    }
+
+    /// A cancelled attempt's result may already be queued behind the key
+    /// that cancelled it. The next session, waiting at its password
+    /// prompt, must not take it: it would become the current session over
+    /// a transport to the other host.
+    #[tokio::test]
+    async fn a_cancelled_connects_queued_result_is_not_taken_by_the_next_session() {
+        let mut a = connecting_again();
+        a.handle_key(press(KeyCode::Esc));
+        let mut c = Session::from_url("sftp://me@c.example").unwrap();
+        c.auth = crate::session::AuthMethod::Password;
+        a.begin_connect(c);
+        assert_eq!(a.screen, Screen::PasswordPrompt);
+
+        a.handle_app_event(AppEvent::Connected {
+            attempt: 2,
+            connected: crate::transport::Connected {
+                transport: Box::new(crate::transport::mock::MockTransport::new()),
+                new_cert_pin: None,
+            },
+        });
+
+        assert!(a.transport.is_none(), "b's transport is not c's");
+        assert!(a.current_session.is_none());
+        assert_eq!(a.screen, Screen::PasswordPrompt);
+    }
+
+    /// Dismissing the changed-key warning ends the attempt that raised it
+    /// as Esc on the connecting screen does.
+    #[tokio::test]
+    async fn dismissing_a_changed_key_warning_makes_its_connects_result_stale() {
+        let mut a = connecting_again();
+        a.handle_app_event(changed_event("ssh-rsa", false));
+        assert_eq!(a.screen, Screen::HostKeyChanged);
+        a.prompt_ready_at = None;
+        a.handle_key(press(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::SessionSelect);
+        let mut c = Session::from_url("sftp://me@c.example").unwrap();
+        c.auth = crate::session::AuthMethod::Password;
+        a.begin_connect(c);
+
+        a.handle_app_event(AppEvent::Connected {
+            attempt: 2,
+            connected: crate::transport::Connected {
+                transport: Box::new(crate::transport::mock::MockTransport::new()),
+                new_cert_pin: None,
+            },
+        });
+
+        assert!(a.transport.is_none());
+        assert!(a.current_session.is_none());
     }
 
     /// One skipped entry is said in the singular, for each kind of skip.

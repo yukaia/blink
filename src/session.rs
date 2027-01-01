@@ -228,6 +228,16 @@ pub struct Session {
     /// `[transfer] upload_mode`, when the file sets it. See
     /// [`Session::upload_mode`] for what applies when it doesn't.
     pub upload_mode: Option<UploadMode>,
+
+    /// The file this session was loaded from, when it has a name of the
+    /// user's choosing rather than the one blink gives a session it
+    /// creates (`sessions/production.ini`, say, perhaps a symlink into
+    /// their dotfiles). Saves go back to that file, whatever the session
+    /// is called by then. `None` for a session blink named or one not
+    /// loaded from a file: its file follows its name. See [`Self::path`].
+    ///
+    /// In memory only, never written to the file.
+    pub file: Option<PathBuf>,
 }
 
 impl Session {
@@ -311,8 +321,19 @@ impl Session {
         format!("{safe}.ini")
     }
 
+    /// Where this session is saved: the file it was loaded from when the
+    /// user named that file ([`Self::file`]), `<name>-<8 hex>.ini` in the
+    /// sessions folder otherwise.
+    ///
+    /// It was always the second. So `t` over a session in `production.ini`
+    /// failed with "No such file"; any save of a session in `work.ini`
+    /// wrote a second file beside it, leaving two sessions of one name; and
+    /// a symlinked `production.ini` was replaced by a plain file.
     pub fn path(&self) -> Result<PathBuf> {
-        Ok(paths::sessions_dir()?.join(self.filename()))
+        match &self.file {
+            Some(file) => Ok(file.clone()),
+            None => Ok(paths::sessions_dir()?.join(self.filename())),
+        }
     }
 
     /// Check that this session satisfies every invariant [`Self::load_from`]
@@ -394,6 +415,10 @@ impl Session {
 
         if let Some(theme) = &self.theme {
             config::validate_theme_name(theme)?;
+            // A theme file may be named anything a file can be: `'90s.ini`
+            // is a theme `t` cycles onto, and saved as is it opened a
+            // quoted string that swallowed the lines after it.
+            validate_ini_round_trip("appearance", "theme", theme)?;
         }
 
         if let Some(pin) = &self.cert_sha256
@@ -474,8 +499,12 @@ impl Session {
         // the legacy file IF it exists AND it loads as a session with the
         // same logical name. We don't blow away an arbitrary file with the
         // same stem — only the one we previously wrote ourselves.
+        //
+        // Only for a file blink names. A save to a file of the user's own
+        // moves nothing, so there is nothing of its to clean up, and the
+        // file at the legacy name is then another of theirs.
         let legacy = paths::sessions_dir()?.join(Self::legacy_name_to_filename(&self.name));
-        if legacy != path && legacy.exists() {
+        if self.file.is_none() && legacy != path && legacy.exists() {
             match Self::load_from(&legacy) {
                 Ok(prev) if prev.name == self.name => {
                     if let Err(e) = fs::remove_file(&legacy) {
@@ -680,6 +709,13 @@ impl Session {
             })
             .transpose()?;
 
+        // Under any name but the one blink would give it, the file is the
+        // user's, and the session stays in it. See `Session::file`.
+        let named_by_blink = path
+            .file_name()
+            .is_some_and(|f| f.to_str() == Some(Self::name_to_filename(&name).as_str()));
+        let file = (!named_by_blink).then(|| path.to_path_buf());
+
         Ok(Self {
             name,
             protocol,
@@ -694,6 +730,7 @@ impl Session {
             accept_invalid_certs,
             cert_sha256,
             upload_mode,
+            file,
         })
     }
 
@@ -911,6 +948,7 @@ impl Session {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         })
     }
 }
@@ -1002,6 +1040,12 @@ fn validate_network_field(field: &str, value: &str) -> Result<()> {
 /// Refusing it is what keeps [`Session::validate`]'s promise that a saved
 /// session reads back as written. Only `save` checks this: files written by
 /// hand load as they always did.
+///
+/// Those two are named in the error because they are the ones people type.
+/// Whatever else the writer and the parser disagree about is found by
+/// asking them: a form feed is written as `\f` and a vertical tab as `\v`,
+/// escapes the parser doesn't know, so they came back as the letters `f`
+/// and `v` (`blink connect 'ftp://host/a%0Cb'`, then saving the session).
 fn validate_ini_round_trip(section: &str, field: &str, value: &str) -> Result<()> {
     if value.starts_with(['"', '\'']) {
         return Err(BlinkError::config(format!(
@@ -1013,7 +1057,28 @@ fn validate_ini_round_trip(section: &str, field: &str, value: &str) -> Result<()
             "{section}.{field} must not start or end with whitespace"
         )));
     }
+    if !survives_the_ini_file(value) {
+        return Err(BlinkError::config(format!(
+            "{section}.{field} holds a character the session file can't keep \
+             (a form feed or vertical tab, say)"
+        )));
+    }
     Ok(())
+}
+
+/// Whether `value`, written as [`Session::save`] writes a value, is what
+/// [`Session::load_from`] reads back.
+fn survives_the_ini_file(value: &str) -> bool {
+    let mut ini = Ini::new();
+    ini.with_section(Some("s")).set("k", value);
+    let mut written = Vec::new();
+    if ini.write_to(&mut written).is_err() {
+        return false;
+    }
+    std::str::from_utf8(&written)
+        .ok()
+        .and_then(|text| Ini::load_from_str(text).ok())
+        .is_some_and(|back| back.get_from(Some("s"), "k") == Some(value))
 }
 
 #[cfg(test)]
@@ -1399,6 +1464,7 @@ mod tests {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         }
     }
 
@@ -1505,7 +1571,7 @@ mod tests {
     #[test]
     fn every_value_validate_accepts_loads_back_as_saved() {
         type Set = fn(&mut Session, &str);
-        let fields: [(&str, Set); 6] = [
+        let fields: [(&str, Set); 7] = [
             ("name", |s, v| s.name = v.into()),
             ("host", |s, v| s.host = v.into()),
             ("username", |s, v| s.username = v.into()),
@@ -1518,6 +1584,7 @@ mod tests {
                     path: format!("/home/me/{v}").into(),
                 }
             }),
+            ("theme", |s, v| s.theme = Some(v.into())),
         ];
         let values = [
             "plain",
@@ -1532,6 +1599,12 @@ mod tests {
             "#hash",
             "back\\slash",
             "it's",
+            // Written as `\f` and `\v`, which read back as the letters.
+            "form\x0cfeed",
+            "vertical\x0btab",
+            "bell\x07",
+            "escape\x1b[0m",
+            "delete\x7f",
         ];
         let mut refused = 0;
         for (field, set) in fields {
@@ -1559,9 +1632,17 @@ mod tests {
                         &back.host,
                         &back.username,
                         &back.remote_dir,
-                        &back.local_dir
+                        &back.local_dir,
+                        &back.theme
                     ),
-                    (&s.name, &s.host, &s.username, &s.remote_dir, &s.local_dir),
+                    (
+                        &s.name,
+                        &s.host,
+                        &s.username,
+                        &s.remote_dir,
+                        &s.local_dir,
+                        &s.theme
+                    ),
                     "{field} = {value:?}",
                 );
                 assert_eq!(
@@ -1597,6 +1678,25 @@ mod tests {
             err.contains("session.name") && err.contains("quote"),
             "{err}"
         );
+    }
+
+    /// `theme='90s` opens a quoted string: the file stopped loading, or
+    /// the quote closed further down and took the lines between with it.
+    #[test]
+    fn a_theme_whose_name_starts_with_a_quote_is_not_written_to_a_session() {
+        let _home = crate::paths::test_home();
+        let mut s = valid();
+        s.save().unwrap();
+        let before = fs::read_to_string(s.path().unwrap()).unwrap();
+
+        s.theme = Some("'90s".into());
+        let err = s.save().unwrap_err().to_string();
+
+        assert!(
+            err.contains("appearance.theme") && err.contains("quote"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(s.path().unwrap()).unwrap(), before);
     }
 
     const MAX_PARALLEL_FOR_TEST: u8 = crate::config::MAX_PARALLEL;
@@ -1746,6 +1846,154 @@ mod tests {
         Session::delete("office").unwrap();
 
         assert!(!hand_named.exists());
+    }
+
+    // --- files the user named ---
+    //
+    // The README documents `sessions/<name>.ini`, and the listing reads any
+    // `*.ini`. Every save went to `<name>-<hash>.ini` all the same.
+
+    /// A session file under a name blink didn't choose, and the one
+    /// session listed from it.
+    fn hand_named(file: &str, body: &str) -> (PathBuf, Session) {
+        let path = paths::sessions_dir().unwrap().join(file);
+        std::fs::write(&path, body).unwrap();
+        let mut listed = Session::list_all().unwrap();
+        assert_eq!(listed.len(), 1);
+        (path, listed.remove(0))
+    }
+
+    const OFFICE: &str = "[session]\nname = office\nprotocol = ftps\nhost = h\n";
+
+    fn session_files() -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(paths::sessions_dir().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `work.ini` holding `name = office` got an `office-<hash>.ini` beside
+    /// it on any save: two sessions called office, and the certificate pin
+    /// accepted for one of them written only to the other.
+    #[test]
+    fn a_session_in_a_file_the_user_named_is_saved_back_to_that_file() {
+        let _home = paths::test_home();
+        let (path, mut s) = hand_named("work.ini", OFFICE);
+
+        s.accept_invalid_certs = true;
+        s.cert_sha256 = Some("ab".repeat(32));
+        s.save().unwrap();
+
+        assert_eq!(s.path().unwrap(), path);
+        assert_eq!(session_files(), ["work.ini"]);
+        let back = Session::load_from(&path).unwrap();
+        assert_eq!(back.cert_sha256, Some("ab".repeat(32)));
+    }
+
+    /// `production.ini` holding `name = production` is also the name blink
+    /// gave files before it added the hash. It is the user's now: saved in
+    /// place, not moved to the hashed name.
+    #[test]
+    fn a_file_named_after_its_session_without_a_hash_is_saved_in_place() {
+        let _home = paths::test_home();
+        let (path, mut s) = hand_named(
+            "production.ini",
+            "[session]\nname = production\nprotocol = sftp\nhost = h\n",
+        );
+
+        s.port = 2222;
+        s.save().unwrap();
+
+        assert_eq!(session_files(), ["production.ini"]);
+        assert_eq!(Session::load_from(&path).unwrap().port, 2222);
+    }
+
+    /// The README promises a symlinked session file is written through; a
+    /// hand-named one was left alone and a plain file written beside it,
+    /// or (named after its session) removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_the_user_named_is_written_through() {
+        let home = paths::test_home();
+        let real = home.path().join("dotfiles-production.ini");
+        std::fs::write(
+            &real,
+            "[session]\nname = production\nprotocol = sftp\nhost = h\n",
+        )
+        .unwrap();
+        let link = paths::sessions_dir().unwrap().join("production.ini");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut s = Session::list_all().unwrap().remove(0);
+
+        s.port = 2222;
+        s.save().unwrap();
+
+        assert_eq!(session_files(), ["production.ini"]);
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(Session::load_from(&real).unwrap().port, 2222);
+    }
+
+    /// Its file is the user's, so a new name for the session is a new
+    /// `name =` in it: nothing is left behind under the old one.
+    #[test]
+    fn renaming_a_session_in_a_file_the_user_named_keeps_the_file() {
+        let _home = paths::test_home();
+        let (path, mut s) = hand_named("work.ini", OFFICE);
+
+        s.name = "home".into();
+        s.save().unwrap();
+
+        assert_eq!(session_files(), ["work.ini"]);
+        assert_eq!(Session::load_from(&path).unwrap().name, "home");
+        assert_eq!(Session::list_all().unwrap()[0].path().unwrap(), path);
+    }
+
+    /// A file blink named still follows the session's name.
+    #[test]
+    fn a_session_in_a_file_blink_named_is_saved_under_its_new_name() {
+        let _home = paths::test_home();
+        saved("sftp://me@a.example", "a");
+        let mut s = Session::list_all().unwrap().remove(0);
+        let old = s.path().unwrap();
+
+        s.name = "b".into();
+        s.save().unwrap();
+
+        let new = paths::sessions_dir()
+            .unwrap()
+            .join(Session::name_to_filename("b"));
+        assert_eq!(s.path().unwrap(), new);
+        assert!(new.exists());
+        assert!(old.exists(), "removing the old file is the renamer's job");
+    }
+
+    /// The pre-hash file of the same name is removed when a session blink
+    /// names is saved, as before, and never on a save to the user's file:
+    /// `work.ini` and `office.ini` may both hold an `office`.
+    #[test]
+    fn saving_removes_a_pre_hash_file_only_for_a_file_blink_names() {
+        let _home = paths::test_home();
+        let dir = paths::sessions_dir().unwrap();
+        std::fs::write(dir.join("office.ini"), OFFICE).unwrap();
+        std::fs::write(dir.join("work.ini"), OFFICE).unwrap();
+        let mut listed = Session::list_all().unwrap();
+        let work = listed
+            .iter()
+            .position(|s| s.file.as_deref() == Some(&*dir.join("work.ini")))
+            .unwrap();
+
+        listed.remove(work).save().unwrap();
+        assert_eq!(session_files(), ["office.ini", "work.ini"]);
+
+        let mut fresh = Session::from_url("ftps://h").unwrap();
+        fresh.name = "office".into();
+        fresh.save().unwrap();
+        let hashed = Session::name_to_filename("office");
+        let mut expected = vec![hashed, "work.ini".to_string()];
+        expected.sort();
+        assert_eq!(session_files(), expected);
     }
 
     /// The file is named after the session; one holding another session

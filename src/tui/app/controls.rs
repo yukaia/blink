@@ -629,6 +629,39 @@ mod tests {
         assert!(logged(&a, "for session work"), "{:?}", a.log);
     }
 
+    /// The session's file was looked for under the name blink would have
+    /// given it: over one in `production.ini`, `t` failed with "No such
+    /// file".
+    #[test]
+    fn t_over_a_session_in_a_file_the_user_named_saves_the_theme_there() {
+        let _home = paths::test_home();
+        let names = Theme::list_all_names();
+        let path = paths::sessions_dir().unwrap().join("production.ini");
+        std::fs::write(
+            &path,
+            format!(
+                "[session]\nname = production\nprotocol = sftp\nhost = h\n\
+                 [appearance]\ntheme = {}\n",
+                names[0]
+            ),
+        )
+        .unwrap();
+        let mut a = app_with_theme(&names[0]);
+        a.screen = Screen::Main;
+        a.current_session = Some(crate::session::Session::list_all().unwrap().remove(0));
+        a.current_session_saved = true;
+
+        a.handle_key(press(KeyCode::Char('t')));
+
+        assert!(!logged(&a, "could not save"), "{:?}", a.log);
+        let on_disk = crate::session::Session::load_from(&path).unwrap();
+        assert_eq!(on_disk.theme.as_deref(), Some(names[1].as_str()));
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
     /// The session in memory went on to name a theme its file didn't.
     #[test]
     fn a_session_theme_that_cant_be_saved_is_not_kept_as_the_sessions() {
@@ -642,6 +675,64 @@ mod tests {
         assert_eq!(
             a.current_session.unwrap().theme.as_deref(),
             Some(names[0].as_str())
+        );
+    }
+
+    /// A theme file named `'90s.ini`, which sorts before every built-in.
+    fn theme_named_with_a_quote() -> Vec<String> {
+        std::fs::write(
+            paths::themes_dir().unwrap().join("'90s.ini"),
+            "[colors]\nbg = #000000\n",
+        )
+        .unwrap();
+        let names = Theme::list_all_names();
+        assert_eq!(names[0], "'90s");
+        names
+    }
+
+    /// `theme = '90s` is a quoted string to the parser: blink didn't start
+    /// again, or the settings up to the next quote were silently lost.
+    #[test]
+    fn t_onto_a_theme_the_config_cant_name_shows_it_and_leaves_the_file() {
+        let _home = paths::test_home();
+        let names = theme_named_with_a_quote();
+        let before = "[general]\ntheme = nord\nconfirm_quit = false\n; it's mine\n";
+        std::fs::write(paths::config_file().unwrap(), before).unwrap();
+        let mut a = app_with_theme(names.last().unwrap());
+        a.screen = Screen::Main;
+
+        a.handle_key(press(KeyCode::Char('t')));
+
+        assert_eq!(a.theme.key, "'90s", "it is on screen all the same");
+        assert_eq!(
+            std::fs::read_to_string(paths::config_file().unwrap()).unwrap(),
+            before
+        );
+        assert!(logged(&a, "could not save theme preference"), "{:?}", a.log);
+        assert!(logged(&a, "would not read back"), "{:?}", a.log);
+    }
+
+    #[test]
+    fn t_onto_a_theme_a_session_file_cant_name_leaves_the_file() {
+        let _home = paths::test_home();
+        let names = theme_named_with_a_quote();
+        let last = names.last().unwrap().clone();
+        let mut a = connected_with_session_theme(&[last.clone(), names[1].clone()]);
+        let path = a.current_session.as_ref().unwrap().path().unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        a.handle_key(press(KeyCode::Char('t')));
+
+        assert_eq!(a.theme.key, "'90s");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            a.current_session.as_ref().unwrap().theme.as_deref(),
+            Some(last.as_str())
+        );
+        assert!(
+            logged(&a, "could not save the session's theme"),
+            "{:?}",
+            a.log
         );
     }
 

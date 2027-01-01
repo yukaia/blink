@@ -12,7 +12,9 @@ use crate::session::Session;
 use super::ftp_impl;
 
 pub struct FtpTransport {
-    stream: AsyncFtpStream,
+    /// `None` once a call has kept the connection for itself. See
+    /// `delegate_ftp_transport!`.
+    stream: Option<AsyncFtpStream>,
     /// What [`Self::reopen`] connects with. See `delegate_ftp_transport!`.
     session: Session,
     password: Option<Zeroizing<String>>,
@@ -24,17 +26,24 @@ pub struct FtpTransport {
 impl FtpTransport {
     pub async fn connect(session: &Session, password: Option<&str>) -> Result<Self> {
         Ok(Self {
-            stream: Self::open(session, password).await?,
+            stream: Some(Self::open(session, password).await?),
             session: session.clone(),
             password: password.map(|p| Zeroizing::new(p.to_string())),
             broken: false,
         })
     }
 
+    /// The session this connects with, for a test that needs a second
+    /// connection to the same server.
+    #[cfg(test)]
+    pub(super) fn session(&self) -> &Session {
+        &self.session
+    }
+
     /// Replace the stream with a fresh connection and login.
     async fn reopen(&mut self) -> Result<()> {
         let password = self.password.as_ref().map(|p| p.as_str());
-        self.stream = Self::open(&self.session, password).await?;
+        self.stream = Some(Self::open(&self.session, password).await?);
         Ok(())
     }
 

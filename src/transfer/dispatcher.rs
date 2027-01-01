@@ -336,11 +336,11 @@ async fn run_loop(
         let probing_w = probing.clone();
 
         // The worker must not reach its completion path before its abort
-        // handle is registered. If it did, `deregister_active` would report
-        // "already removed" (which `run_one` reads as "cancel won the race")
-        // and return without ever marking the job Complete or Failed — the
-        // job would sit Active in the UI forever, and the late
-        // `register_active` below would leak a handle that nothing removes.
+        // handle is registered. If it did, `finish` would find no handle
+        // (which it reads as "cancel won the race") and return without
+        // ever marking the job Complete or Failed — the job would sit
+        // Active in the UI forever, and the late `register_active` below
+        // would leak a handle that nothing removes.
         // Gate the body on a oneshot that fires only after registration.
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -361,15 +361,15 @@ async fn run_loop(
             ))
             .catch_unwind()
             .await;
-            if let Err(panic) = ran
-                && manager_p.deregister_active(job_id)
-            {
+            if let Err(panic) = ran {
                 let what = panic
                     .downcast_ref::<&str>()
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "unknown cause".into());
-                manager_p.mark(
+                // No-op when the job was cancelled, or had finished before
+                // the panic: its handle is gone either way.
+                manager_p.finish(
                     job_id,
                     TransferState::Failed(error::sanitize(format!("internal error: {what}"))),
                 );
@@ -569,21 +569,17 @@ async fn run_one(
     drop(prog_tx);
     let _ = progress_task.await;
 
-    // Deregister before marking. If cancel() won the race, the entry's
-    // already gone — and our final mark would clobber the "cancelled"
-    // state that cancel() already wrote.
-    if !manager.deregister_active(id) {
-        return;
-    }
-
-    match result {
-        Ok(()) => manager.mark(id, TransferState::Complete),
+    let state = match result {
+        Ok(()) => TransferState::Complete,
         // Defense-in-depth: re-sanitize at the storage boundary. Every BlinkError
         // constructor already sanitizes its payload, but `Io(e)` and any future
         // variant whose Display could pull in unsanitized text would slip past
         // otherwise — and this state string ends up rendered in the TUI.
-        Err(e) => manager.mark(id, TransferState::Failed(error::sanitize(e.to_string()))),
-    }
+        Err(e) => TransferState::Failed(error::sanitize(e.to_string())),
+    };
+    // One call, so a cancel lands wholly before it or wholly after: if
+    // cancel() won, the job is already Cancelled and this changes nothing.
+    manager.finish(id, state);
 }
 
 /// Tokio's clock, which a test can pause and move; the same as the system
@@ -714,6 +710,7 @@ mod tests {
             accept_invalid_certs: false,
             cert_sha256: None,
             upload_mode: None,
+            file: None,
         }
     }
 

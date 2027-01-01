@@ -40,6 +40,66 @@ fails as not found. FTP has the same limit. Fixing it means turning
 `Transport` trait, `join_remote`, transfer jobs, checkpoints. That's large
 for names that are rare on servers in use.
 
+## Backslashes in session, config and theme files
+
+Found in the third audit (2026-12-31). The INI parser reads a backslash
+as the start of an escape, so a hand-written `key_path =
+C:\Users\me\.ssh\id_ed25519` loads as `C:Usersme.sshid_ed25519`, and
+`username = CORP\alice` loses its backslash. Files blink writes are
+fine: it doubles them. The README now says to write `\\`. Reading
+backslashes literally instead would change what existing files mean (a
+doubled backslash would load as two), so it is a format change to decide
+on, not a fix to slip in.
+
+## FTP names that start with a space
+
+Found in the third audit (2026-12-31). suppaftp's listing parser takes
+any run of spaces before the name as the separator, so a file named ` x`
+is listed as `x`, and every operation then addresses `x`. Getting the
+spaces back means assuming one space exactly sits between the date and
+the name; a server that pads with two would have every name gain a
+space. Upstream's parser to fix, or MLSD to use where a server has it.
+
+## A paste on a Unix terminal without bracketed paste
+
+Found in the third audit (2026-12-31). Where the terminal ignores
+bracketed paste, a paste arrives as keys: a newline submits an open
+prompt and the rest runs as commands. The Windows guard (`read_burst`)
+can't be used as it is, because where bracketed paste works a burst of
+keys with a newline in it is type-ahead delivered in a clump (`name`,
+Enter, `j` over a slow link), and no rule on the keys tells the two
+apart. The sound way is to ask the terminal whether mode 2004 is on
+(DECRQM); crossterm 0.29 reads the reply as an unfinished sequence, so
+it needs support there or a probe before crossterm starts.
+
+## Small limits left by the third audit's fixes
+
+- The password answered to a keyboard-interactive prompt is handed to
+  russh by value and isn't wiped; nor is what russh copies while decoding
+  a key.
+- An SFTP listing stopped at the 64 MiB cap leaves its directory handle
+  open on the server until the connection closes: the handle is
+  russh-sftp's.
+- Case folding is asked of the download folder, Unicode normalization is
+  not: ext4 with casefold on Linux can still lose one of a composed and a
+  decomposed spelling of a name.
+- The replace step of an upload runs to its end through a cancel, and
+  quitting gives it 5 seconds (`transport::EXIT_REPLACE_WAIT`). One that
+  takes longer, on a server slow to answer, is still cut off where it
+  stands, as is one under way when a second signal or a crash ends blink:
+  the old file may then be left beside its name, ending `.blink-old`.
+  blink says so when the wait runs out.
+- Only a replace that moves the old file aside is tracked on SFTP. A
+  single rename request on the wire when its upload is cancelled
+  (`posix-rename`, or the plain rename tried first) is not, so the same
+  file queued again doesn't wait for its answer. The request was sent
+  before the cancel and nothing follows it, so it would take a server
+  answering one connection's request after another's later ones to
+  matter.
+- A signal sent between the run loop ending and the terminal being
+  restored (while the dispatcher shuts down and checkpoints are written,
+  which is bounded) is still swallowed.
+
 ## Check pasting on a real Windows console
 
 The Windows console has no bracketed paste in crossterm, so a paste
@@ -66,10 +126,8 @@ Re-run it before picking one up; `cargo llvm-cov report --text` marks each
 line run zero times. Apart from test-only stubs, this is what no test
 runs:
 
-- `run_one`'s return when a cancel lands between a job finishing and it
-  being marked, and a worker whose start signal never comes. Both are
-  races the code closes; forcing either needs a pause point in the
-  dispatcher.
+- A worker whose start signal never comes: a race the code closes;
+  forcing it needs a pause point in the dispatcher.
 - The "no image preview: <why>" line, which depends on the terminal's
   environment variables (`TMUX` and the like): a test would have to set
   them for the whole process.

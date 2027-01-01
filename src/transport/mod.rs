@@ -117,6 +117,178 @@ pub(crate) fn remote_aside_path(remote: &str) -> String {
     }
 }
 
+/// The remote files being replaced right now, by any connection of this
+/// process. See [`REPLACES`].
+///
+/// A replace runs on a task of its own so that a cancel can't stop it half
+/// way, which means it can outlive the upload that started it. Two things
+/// need to know it is still going: the next upload to the same file, whose
+/// partial has the name the replace is about to rename, and the way out of
+/// blink, where the runtime stops every task wherever it stands.
+pub(crate) struct Replaces {
+    state: parking_lot::Mutex<ReplacesState>,
+    /// Woken whenever a replace ends.
+    ended: tokio::sync::Notify,
+}
+
+struct ReplacesState {
+    /// How many replaces are in flight for each file, named by the server
+    /// and account it is on (as [`origin_of`] names them) and its path. A
+    /// count, since an upload's and a rename's can both be replacing one.
+    in_flight: std::collections::BTreeMap<(String, String), usize>,
+    /// Set by [`Replaces::finish`], for good.
+    quitting: bool,
+}
+
+/// Every replace in flight in this process. Shared by all connections: the
+/// upload that must wait for a replace is on another one.
+pub(crate) static REPLACES: Replaces = Replaces::new();
+
+/// How long quitting waits for the replaces in flight. See
+/// [`Replaces::finish`].
+///
+/// A replace is at most four commands and a look at what is there, so on
+/// a connection that is answering at all it ends well inside a second;
+/// this leaves room for a slow link. It can't be waited out: every step
+/// has a deadline of its own, a minute each, and a quit that sat for
+/// minutes on a dead server would look hung. Five seconds is about as long
+/// as one can take and still read as blink finishing something.
+pub(crate) const EXIT_REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Replaces {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(ReplacesState {
+                in_flight: std::collections::BTreeMap::new(),
+                quitting: false,
+            }),
+            ended: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    /// Record a replace of `dest` on `origin` as in flight, until what is
+    /// returned is dropped. Called before the replace's task starts, and
+    /// the task owns what is returned: it is then dropped however the task
+    /// ends, by a panic or the runtime stopping as much as by finishing.
+    pub(crate) fn enter(&'static self, origin: &str, dest: &str) -> ReplaceInFlight {
+        let file = (origin.to_string(), dest.to_string());
+        *self.state.lock().in_flight.entry(file.clone()).or_default() += 1;
+        ReplaceInFlight {
+            replaces: self,
+            file,
+        }
+    }
+
+    /// How many replaces are in flight.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.state.lock().in_flight.values().sum()
+    }
+
+    /// Wait until no replace of `dest` on `origin` is in flight, for an
+    /// upload about to write that file's partial. At most `limit`: a
+    /// replace that hasn't ended by then fails the upload, which has
+    /// touched nothing yet.
+    ///
+    /// Cancelling an upload frees its destination at once, while its
+    /// replace carries on over the old connection. Re-queued straight
+    /// away, the same file's next upload created the partial anew, under
+    /// the name the first one's replace was about to rename: that rename
+    /// then put a partial still being written under the final name and
+    /// removed the old file, and if the second upload failed, a truncated
+    /// file was all that was left.
+    pub(crate) async fn wait_for(
+        &self,
+        origin: &str,
+        dest: &str,
+        limit: std::time::Duration,
+    ) -> Result<()> {
+        let file = (origin.to_string(), dest.to_string());
+        if self
+            .until(|state| !state.in_flight.contains_key(&file), limit)
+            .await
+        {
+            return Ok(());
+        }
+        Err(crate::error::BlinkError::transport(format!(
+            "upload {dest}: the file is still being replaced by an earlier \
+             upload after {}s; try again once that has ended",
+            limit.as_secs(),
+        )))
+    }
+
+    /// On the way out of blink: wait for every replace in flight to end,
+    /// `limit` at most, and say whether they all did. From the call on no
+    /// replace moves a file aside (see [`ReplaceInFlight::may_move_aside`]),
+    /// so none can start into the time that's left.
+    ///
+    /// Quitting stops the runtime, and every task at its next await. A
+    /// replace caught between moving the old file aside and renaming the
+    /// new one into place left nothing under the name.
+    pub(crate) async fn finish(&self, limit: std::time::Duration) -> bool {
+        self.state.lock().quitting = true;
+        self.until(|state| state.in_flight.is_empty(), limit).await
+    }
+
+    /// Wait for `done`, looked at again each time a replace ends; `false`
+    /// if `limit` passes first.
+    async fn until(
+        &self,
+        mut done: impl FnMut(&ReplacesState) -> bool,
+        limit: std::time::Duration,
+    ) -> bool {
+        let waited = async {
+            loop {
+                let ended = self.ended.notified();
+                tokio::pin!(ended);
+                // Listening before the look, so a replace that ends between
+                // the look and the wait isn't missed.
+                ended.as_mut().enable();
+                if done(&self.state.lock()) {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        tokio::time::timeout(limit, waited).await.is_ok()
+    }
+}
+
+/// A replace recorded in a [`Replaces`] for as long as this lives.
+pub(crate) struct ReplaceInFlight {
+    replaces: &'static Replaces,
+    file: (String, String),
+}
+
+impl ReplaceInFlight {
+    /// Whether the replace may still move the file at `dest` aside: not
+    /// once blink is quitting. What's left of the run may not be enough to
+    /// rename the new file into its place, and until the old one moves
+    /// there is nothing to undo: it stays under its name, and the upload
+    /// beside it as a partial.
+    pub(crate) fn may_move_aside(&self, dest: &str) -> Result<()> {
+        if self.replaces.state.lock().quitting {
+            return Err(crate::error::BlinkError::transport(format!(
+                "rename {dest}: blink is quitting, so the file there was not replaced"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReplaceInFlight {
+    fn drop(&mut self) {
+        let mut state = self.replaces.state.lock();
+        if let Some(count) = state.in_flight.get_mut(&self.file) {
+            *count -= 1;
+            if *count == 0 {
+                state.in_flight.remove(&self.file);
+            }
+        }
+        drop(state);
+        self.replaces.ended.notify_waiters();
+    }
+}
+
 /// Sidecar recording which remote file a `.blink-part` holds bytes of.
 ///
 /// See [`decide_resume`] for why bytes alone are not enough to resume.
@@ -385,11 +557,14 @@ pub(crate) async fn write_part_meta(
     let path = part_meta_path(local_path);
     let _ = tokio::fs::remove_file(&path).await;
     let written = async {
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // It names the account, the server and the remote path, and sits in
+        // the download folder, which other users may be able to read. The
+        // partial beside it keeps the umask's mode: it becomes the file.
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&path).await?;
         tokio::io::AsyncWriteExt::write_all(&mut f, &raw).await?;
         // A tokio `File` hands each write to a blocking thread and returns;
         // without this the write could still be in flight when the file is
@@ -1909,6 +2084,166 @@ mod tests {
         assert_eq!(old.origin, None);
     }
 
+    /// A record of its own, so a test's replaces aren't another's.
+    fn replaces() -> &'static Replaces {
+        Box::leak(Box::new(Replaces::new()))
+    }
+
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The upload that waits is the one re-queued after a cancel: the
+    /// cancelled one's replace is still renaming the partial they share.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_waits_for_a_replace_in_flight_on_its_destination() {
+        let replaces = replaces();
+        let held = replaces.enter("me@host:22", "/a/f.bin");
+        let mut waiting = std::pin::pin!(replaces.wait_for("me@host:22", "/a/f.bin", MINUTE));
+
+        let early = tokio::time::timeout(MINUTE / 2, &mut waiting).await;
+        assert!(early.is_err(), "the replace is still in flight");
+
+        drop(held);
+        waiting.await.expect("the destination was released");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_fails_when_the_replace_before_it_never_ends() {
+        let replaces = replaces();
+        let _held = replaces.enter("me@host:22", "/a/f.bin");
+        let started = tokio::time::Instant::now();
+
+        let err = replaces
+            .wait_for("me@host:22", "/a/f.bin", MINUTE)
+            .await
+            .expect_err("the replace never ended");
+
+        assert_eq!(started.elapsed(), MINUTE);
+        let err = err.to_string();
+        assert!(
+            err.contains("/a/f.bin") && err.contains("still being replaced"),
+            "{err}"
+        );
+    }
+
+    /// The same path on another server, or under another account, is
+    /// another file.
+    #[tokio::test(start_paused = true)]
+    async fn a_replace_holds_up_only_uploads_to_the_file_it_replaces() {
+        let replaces = replaces();
+        let _held = replaces.enter("me@host:22", "/a/f.bin");
+
+        for (origin, dest) in [
+            ("me@host:22", "/a/g.bin"),
+            ("me@other:22", "/a/f.bin"),
+            ("you@host:22", "/a/f.bin"),
+        ] {
+            let started = tokio::time::Instant::now();
+            replaces.wait_for(origin, dest, MINUTE).await.unwrap();
+            assert_eq!(
+                started.elapsed(),
+                std::time::Duration::ZERO,
+                "{origin} {dest}"
+            );
+        }
+    }
+
+    /// Two replaces of one file (an upload's and a rename's) hold it until
+    /// both have ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_is_released_when_its_last_replace_ends() {
+        let replaces = replaces();
+        let first = replaces.enter("me@host:22", "/f");
+        let second = replaces.enter("me@host:22", "/f");
+
+        drop(first);
+        assert_eq!(replaces.in_flight(), 1);
+        assert!(replaces.wait_for("me@host:22", "/f", MINUTE).await.is_err());
+
+        drop(second);
+        assert_eq!(replaces.in_flight(), 0);
+        replaces.wait_for("me@host:22", "/f", MINUTE).await.unwrap();
+    }
+
+    /// The replace runs on a task of its own. However that ends, the file
+    /// must not stay held: nothing could be uploaded to it again.
+    #[tokio::test]
+    async fn a_replace_that_panics_or_is_dropped_releases_its_destination() {
+        let replaces = replaces();
+
+        let held = replaces.enter("me@host:22", "/f");
+        let panicked = tokio::spawn(async move {
+            let _held = held;
+            panic!("a bug in the replace");
+        });
+        assert!(panicked.await.unwrap_err().is_panic());
+        assert_eq!(replaces.in_flight(), 0);
+
+        let held = replaces.enter("me@host:22", "/f");
+        let never = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        never.abort();
+        assert!(never.await.unwrap_err().is_cancelled());
+        assert_eq!(replaces.in_flight(), 0);
+    }
+
+    /// Quitting drops the runtime, which stops every task where it stands:
+    /// for a replace, possibly with the old file moved aside and nothing
+    /// under its name.
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_for_the_replaces_in_flight() {
+        let replaces = replaces();
+        let held = replaces.enter("me@host:22", "/f");
+        let replace = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            drop(held);
+        });
+        let started = tokio::time::Instant::now();
+
+        assert!(replaces.finish(EXIT_REPLACE_WAIT).await, "all finished");
+
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+        replace.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_with_no_replace_in_flight_doesnt_wait() {
+        let started = tokio::time::Instant::now();
+        assert!(replaces().finish(EXIT_REPLACE_WAIT).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// Each step of a replace may take a minute to give up. The quit
+    /// doesn't wait that out.
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_no_longer_than_its_bound_for_a_replace_that_hangs() {
+        let replaces = replaces();
+        let _held = replaces.enter("me@host:22", "/f");
+        let started = tokio::time::Instant::now();
+
+        assert!(!replaces.finish(EXIT_REPLACE_WAIT).await, "one was left");
+
+        assert_eq!(started.elapsed(), EXIT_REPLACE_WAIT);
+    }
+
+    /// A transfer still running at the quit may reach its replace during
+    /// the wait, or after it. Started then, it would be cut off half way;
+    /// refused, the old file stays where it is.
+    #[tokio::test(start_paused = true)]
+    async fn no_file_is_moved_aside_once_blink_is_quitting() {
+        let replaces = replaces();
+        let before = replaces.enter("me@host:22", "/f");
+        before.may_move_aside("/f").expect("not quitting yet");
+
+        assert!(!replaces.finish(EXIT_REPLACE_WAIT).await);
+
+        let err = before.may_move_aside("/f").unwrap_err().to_string();
+        assert!(err.contains("/f") && err.contains("quitting"), "{err}");
+        let after = replaces.enter("me@host:22", "/g");
+        assert!(after.may_move_aside("/g").is_err());
+    }
+
     #[test]
     fn the_origin_names_user_host_and_port_with_the_host_folded() {
         let mut s = crate::session::Session::from_url("sftp://me@Files.Example:2222/").unwrap();
@@ -2170,6 +2505,24 @@ mod tests {
             let offset = resume_offset(&local, "/r/foo", stamp(), "origin").await;
 
             assert_eq!(offset.unwrap(), 4);
+        }
+
+        /// The sidecar names the server, the account and the remote path.
+        /// In a download folder others can read, the umask's default mode
+        /// showed them all three.
+        #[tokio::test]
+        async fn the_sidecar_is_readable_by_the_user_alone() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = crate::paths::test_home();
+            let local = home.path().join("foo");
+
+            write_part_meta(&local, "/r/foo", stamp(), "alice@example.org:22").await;
+
+            let mode = std::fs::metadata(part_meta_path(&local))
+                .expect("the sidecar was written")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
 
         /// Appending to a partial with a second name changes the file under

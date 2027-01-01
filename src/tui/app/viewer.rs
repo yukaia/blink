@@ -22,6 +22,9 @@ use crate::tui::state::{ImageArea, ViewSource, Viewer, ViewerKind};
 
 use super::{App, LogLevel, Pane, Screen};
 
+/// Held by the image decode that is running; see [`render_in_turn`].
+static DECODING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 impl App {
     /// Handle 'v' on the main view: classify the cursor file, open the viewer
     /// modal in `Loading` state, and spawn the appropriate fetch task.
@@ -227,8 +230,9 @@ impl App {
     /// events included) for as long as it took. Now a finished render for
     /// `area` is returned at once and reused on later redraws; otherwise one
     /// is started on the blocking pool, unless one is already running, and
-    /// `image_rendered` takes the result. While it runs, resizes only change
-    /// the area asked for: when the render lands, a result for an area no
+    /// `image_rendered` takes the result. It waits there for any other
+    /// viewer's decode to end first: see [`render_in_turn`]. While it runs,
+    /// resizes only change the area asked for: when the render lands, a result for an area no
     /// longer current is kept but not written, and the next call starts one
     /// render for the current area. However fast a window is dragged, that
     /// is one render running and at most one after it.
@@ -257,13 +261,9 @@ impl App {
             let bytes = bytes.clone();
             let viewer_id = *id;
             let tx = self.app_event_tx.clone();
+            let wanted = std::sync::Arc::downgrade(&render.alive);
             tokio::task::spawn_blocking(move || {
-                let result = match preview::backend_for(proto) {
-                    Some(backend) => backend
-                        .render(&bytes, area.x, area.y, area.w, area.h)
-                        .map_err(|e| e.to_string()),
-                    None => Err("no supported graphics protocol".to_string()),
-                };
+                let result = render_in_turn(&wanted, proto, &bytes, area);
                 let _ = tx.send(AppEvent::ImageRendered {
                     viewer_id,
                     area,
@@ -297,11 +297,41 @@ impl App {
                 self.image_needs_redraw = true;
             }
             Err(e) => {
+                // The decoder's own words about bytes a server sent, shown
+                // here directly; the log below sanitizes what it is given.
+                let e = crate::error::sanitize(e);
                 viewer.kind = ViewerKind::Unsupported(format!("image preview failed: {e}"));
                 self.image_needs_redraw = false;
                 self.push_log(LogLevel::Warn, format!("image preview: {e}"));
             }
         }
+    }
+}
+
+/// Render `bytes` for `area`, once no other image is being decoded.
+///
+/// A decode can't be stopped once it has started, so closing the viewer
+/// leaves it running, and each viewer guards only its own renders. Closing
+/// and reopening a large image used to stack one decode per opening, each
+/// with working memory up to the cap in [`preview`]. Taking turns keeps
+/// that to one at a time. A render whose viewer went away while it waited
+/// has nothing to draw into, so it isn't run: it fails, saying so, which
+/// `image_rendered` drops as it does any result for a viewer since closed.
+fn render_in_turn(
+    wanted: &std::sync::Weak<()>,
+    proto: preview::GraphicsProtocol,
+    bytes: &[u8],
+    area: ImageArea,
+) -> Result<Vec<u8>, String> {
+    let _turn = DECODING.lock();
+    if wanted.upgrade().is_none() {
+        return Err("the viewer was closed".to_string());
+    }
+    match preview::backend_for(proto) {
+        Some(backend) => backend
+            .render(bytes, area.x, area.y, area.w, area.h)
+            .map_err(|e| e.to_string()),
+        None => Err("no supported graphics protocol".to_string()),
     }
 }
 
@@ -768,7 +798,7 @@ mod tests {
     fn nothing_is_written_until_a_redraw_is_owed() {
         let mut a = viewing_image(ImageRender {
             done: Some((AREA, b"esc".to_vec())),
-            in_flight: None,
+            ..Default::default()
         });
         a.image_needs_redraw = false;
         assert_eq!(a.image_output_for(AREA), None);
@@ -778,7 +808,7 @@ mod tests {
     fn a_finished_render_for_this_area_is_written_once() {
         let mut a = viewing_image(ImageRender {
             done: Some((AREA, b"esc".to_vec())),
-            in_flight: None,
+            ..Default::default()
         });
         assert_eq!(a.image_output_for(AREA), Some(b"esc".to_vec()));
         assert!(!a.image_needs_redraw);
@@ -797,8 +827,8 @@ mod tests {
     fn a_render_already_running_is_not_started_twice() {
         let other = ImageArea { w: 99, ..AREA };
         let mut a = viewing_image(ImageRender {
-            done: None,
             in_flight: Some(other),
+            ..Default::default()
         });
         // No runtime here: starting a render would panic.
         assert_eq!(a.image_output_for(AREA), None);
@@ -836,8 +866,8 @@ mod tests {
     #[test]
     fn a_finished_render_is_kept_and_owed_a_redraw() {
         let mut a = viewing_image(ImageRender {
-            done: None,
             in_flight: Some(AREA),
+            ..Default::default()
         });
         a.image_needs_redraw = false;
         a.image_rendered(7, AREA, Ok(b"esc".to_vec()));
@@ -852,8 +882,8 @@ mod tests {
     #[test]
     fn a_render_for_another_viewer_is_dropped() {
         let mut a = viewing_image(ImageRender {
-            done: None,
             in_flight: Some(AREA),
+            ..Default::default()
         });
         a.image_rendered(8, AREA, Ok(b"esc".to_vec()));
         let ViewerKind::Image { render, .. } = &a.viewer.as_ref().unwrap().kind else {
@@ -861,6 +891,99 @@ mod tests {
         };
         assert_eq!(render.done, None);
         assert_eq!(render.in_flight, Some(AREA));
+    }
+
+    /// `PreviewError::Decode` carries the decoder's own words about bytes a
+    /// server sent. The log sanitizes what it is given; the viewer shows the
+    /// reason directly.
+    #[test]
+    fn a_render_failure_shown_in_the_viewer_is_sanitized() {
+        let mut a = viewing_image(ImageRender {
+            in_flight: Some(AREA),
+            ..Default::default()
+        });
+        a.image_rendered(7, AREA, Err("bad chunk\u{1b}[2J\u{202E}gnp".into()));
+        match &a.viewer.as_ref().unwrap().kind {
+            ViewerKind::Unsupported(why) => {
+                assert!(why.starts_with("image preview failed: bad chunk"), "{why}");
+                assert!(
+                    !why.contains('\u{1b}') && !why.contains('\u{202E}'),
+                    "{why:?}"
+                );
+            }
+            other => panic!("expected the failure, got {other:?}"),
+        }
+    }
+
+    fn tiny_png() -> bytes::Bytes {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        bytes::Bytes::from(out)
+    }
+
+    /// A decode can't be stopped once started, and the one-render guard is
+    /// per viewer: closing and reopening a large image, over and over, ran
+    /// that many decodes at once, each with its own working memory.
+    #[tokio::test]
+    async fn only_one_image_is_decoded_at_a_time() {
+        let mut a = viewing_image(ImageRender::default());
+        a.config.terminal.image_preview = ImagePreviewMode::Kitty;
+        let Some(Viewer {
+            kind: ViewerKind::Image { bytes, .. },
+            ..
+        }) = a.viewer.as_mut()
+        else {
+            unreachable!()
+        };
+        *bytes = tiny_png();
+        let mut events = a.app_event_rx.take().unwrap();
+
+        // Another decode is running, on a thread of its own as one would.
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let running = std::thread::spawn(move || {
+            let _turn = super::DECODING.lock();
+            started.send(()).unwrap();
+            let _ = finished.recv();
+        });
+        has_started.recv().unwrap();
+        assert_eq!(a.image_output_for(AREA), None);
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await;
+        assert!(early.is_err(), "decoded alongside the one running");
+
+        drop(finish);
+        running.join().unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("it runs once the other is done")
+            .unwrap();
+        a.handle_app_event(ev);
+        let ViewerKind::Image { render, .. } = &a.viewer.as_ref().unwrap().kind else {
+            panic!("the image rendered");
+        };
+        assert!(render.done.is_some());
+    }
+
+    /// The decodes waiting behind the one running are for viewers the user
+    /// has since closed. Each skips itself when its turn comes.
+    #[test]
+    fn a_render_whose_viewer_has_closed_is_not_decoded() {
+        let png = tiny_png();
+        let proto = crate::preview::GraphicsProtocol::Kitty;
+
+        let viewer = ImageRender::default();
+        let wanted = std::sync::Arc::downgrade(&viewer.alive);
+        assert!(super::render_in_turn(&wanted, proto, &png, AREA).is_ok());
+
+        drop(viewer);
+        assert_eq!(
+            super::render_in_turn(&wanted, proto, &png, AREA),
+            Err("the viewer was closed".to_string()),
+        );
     }
 
     #[tokio::test]

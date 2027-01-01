@@ -335,10 +335,14 @@ pub struct EventStream {
     /// Terminal events read along with a key burst (see [`read_burst`]) and
     /// not yet returned, oldest first.
     queued: std::collections::VecDeque<Result<Event>>,
+    /// The key a paste longer than one burst goes on with: see
+    /// [`read_burst`].
+    paste_rest: Option<KeyEvent>,
 }
 
 /// The most keys [`read_burst`] takes in one go. A longer paste arrives as
-/// more than one, each a paste of its own.
+/// more than one, each a paste of its own, the later ones known for the
+/// rest of it by the key `read_burst` hands back.
 const MAX_BURST: usize = 4096;
 
 /// What a terminal event is to the App: `None` for one it doesn't want (a
@@ -363,11 +367,19 @@ fn convert(ev: CrosstermEvent) -> Option<Event> {
 /// A burst [`burst_as_paste`] takes for pasted text comes back as one
 /// [`Event::Paste`], which the App puts into the open text field, or
 /// ignores; otherwise its keys come back one by one, as they would have.
+///
+/// A paste that fills the burst with a key still waiting behind it is not
+/// over. That key is handed back, to start the next burst with `continues`
+/// set: the rest of a paste is pasted text whatever it looks like alone.
+/// The last of a paste of 4097 characters is one key, and when that was a
+/// newline it arrived as a pressed Enter and submitted the prompt.
 fn read_burst<S>(
     first: KeyEvent,
+    continues: bool,
     stream: &mut S,
     queued: &mut std::collections::VecDeque<Result<Event>>,
-) where
+) -> Option<KeyEvent>
+where
     S: Stream<Item = std::io::Result<CrosstermEvent>> + Unpin,
 {
     let mut keys = vec![first];
@@ -393,22 +405,46 @@ fn read_burst<S>(
             Some(None) | None => break,
         }
     }
-    match burst_as_paste(&keys) {
-        Some(text) => queued.push_back(Ok(Event::Paste(text))),
-        None => queued.extend(keys.into_iter().map(|k| Ok(Event::Key(k)))),
+    let full = keys.len() == MAX_BURST;
+    let pasted = match burst_as_paste(&keys, continues) {
+        Some(text) => {
+            queued.push_back(Ok(Event::Paste(text)));
+            true
+        }
+        None => {
+            queued.extend(keys.into_iter().map(|k| Ok(Event::Key(k))));
+            false
+        }
+    };
+    // Whether the paste goes on is known only by looking: a key waiting
+    // right now came with it, one pressed later will not be here yet.
+    let mut rest = None;
+    while pasted && full && after.is_none() {
+        match stream.next().now_or_never() {
+            Some(Some(Ok(CrosstermEvent::Key(k)))) if k.kind == KeyEventKind::Press => {
+                rest = Some(k);
+                break;
+            }
+            Some(Some(Ok(other))) => after = convert(other).map(Ok),
+            Some(Some(Err(e))) => after = Some(Err(e.into())),
+            Some(None) | None => break,
+        }
     }
     queued.extend(after);
+    rest
 }
 
 /// The text `keys` type, if they look pasted rather than pressed: all
 /// characters, Enter or Tab, and not one key over and over, which is a
-/// held key or keys pressed while blink was busy (or a lone key).
+/// held key or keys pressed while blink was busy (or a lone key). With
+/// `continues` they go on from a paste (see [`read_burst`]), and one key
+/// over and over, or alone, is the end of it.
 ///
 /// The danger this closes: pasted into a prompt as keys, a newline is
 /// Enter, which submits it, and the rest of the paste then runs as
 /// commands on the main view.
-fn burst_as_paste(keys: &[KeyEvent]) -> Option<String> {
-    if keys.iter().all(|k| k.code == keys[0].code) {
+fn burst_as_paste(keys: &[KeyEvent], continues: bool) -> Option<String> {
+    if !continues && keys.iter().all(|k| k.code == keys[0].code) {
         return None;
     }
     let mut text = String::with_capacity(keys.len());
@@ -441,6 +477,7 @@ impl EventStream {
             app,
             deferred: None,
             queued: Default::default(),
+            paste_rest: None,
         }
     }
 
@@ -448,6 +485,15 @@ impl EventStream {
         // Anything held back by the last coalesce pass goes first.
         if let Some(ev) = self.queued.pop_front() {
             return ev;
+        }
+        // The rest of a paste, ahead of anything else: it was typed, as
+        // far as the user is concerned, with what has just been returned.
+        if let Some(k) = self.paste_rest.take() {
+            let crossterm = self.crossterm.get_or_insert_with(CrosstermEventStream::new);
+            self.paste_rest = read_burst(k, true, crossterm, &mut self.queued);
+            if let Some(ev) = self.queued.pop_front() {
+                return ev;
+            }
         }
         if let Some(ev) = self.deferred.take() {
             return Ok(Event::App(ev));
@@ -471,7 +517,7 @@ impl EventStream {
                         Some(Ok(CrosstermEvent::Key(k)))
                             if cfg!(windows) && k.kind == KeyEventKind::Press =>
                         {
-                            read_burst(k, crossterm, &mut self.queued);
+                            self.paste_rest = read_burst(k, false, crossterm, &mut self.queued);
                             if let Some(ev) = self.queued.pop_front() {
                                 return ev;
                             }
@@ -611,7 +657,7 @@ mod tests {
             })
             .chain(futures::stream::pending());
         let mut queued = std::collections::VecDeque::new();
-        read_burst(first, &mut stream, &mut queued);
+        read_burst(first, false, &mut stream, &mut queued);
         let labels = queued
             .into_iter()
             .map(|ev| match ev.unwrap() {
@@ -743,11 +789,93 @@ mod tests {
         let CrosstermEvent::Key(first) = typed("a").remove(0) else {
             unreachable!()
         };
-        read_burst(first, &mut stream, &mut queued);
+        read_burst(first, false, &mut stream, &mut queued);
         assert!(matches!(queued.pop_front(), Some(Ok(Event::Paste(t))) if t == "abc"));
         let err = queued.pop_front().unwrap().err().expect("the error");
         assert!(err.to_string().contains("console gone"), "{err}");
         assert!(queued.is_empty(), "`d` is left for the next read");
+    }
+
+    /// Read `events` as `EventStream::next` does, burst after burst, each
+    /// going on from the key the one before handed back: what came out, as
+    /// short labels with a paste by its length.
+    fn bursts(events: Vec<CrosstermEvent>) -> Vec<String> {
+        let mut stream =
+            futures::stream::iter(events.into_iter().map(Ok)).chain(futures::stream::pending());
+        let mut queued = std::collections::VecDeque::new();
+        let mut rest = None;
+        loop {
+            let (first, continues) = match rest.take() {
+                Some(k) => (k, true),
+                None => match stream.next().now_or_never() {
+                    Some(Some(Ok(CrosstermEvent::Key(k)))) => (k, false),
+                    _ => break,
+                },
+            };
+            rest = read_burst(first, continues, &mut stream, &mut queued);
+        }
+        queued
+            .into_iter()
+            .map(|ev| match ev.unwrap() {
+                Event::Paste(text) => format!("paste of {}", text.chars().count()),
+                Event::Key(k) => format!("key {:?}", k.code),
+                _ => "other".to_string(),
+            })
+            .collect()
+    }
+
+    /// A paste longer than one burst goes on being a paste. Its last
+    /// burst can be a single Enter — a paste of 4097 characters ending in
+    /// a newline — which, read as a burst of its own, was a lone key: it
+    /// submitted the prompt the rest had just been pasted into.
+    #[test]
+    fn a_paste_longer_than_one_burst_stays_a_paste_to_its_last_key() {
+        let mut text = "ab".repeat(MAX_BURST / 2);
+        text.push('\n');
+        assert_eq!(bursts(typed(&text)), ["paste of 4096", "paste of 1"]);
+
+        // Likewise a remainder that is one key over and over.
+        let mut text = "ab".repeat(MAX_BURST / 2);
+        text.push_str("\n\n\n");
+        assert_eq!(bursts(typed(&text)), ["paste of 4096", "paste of 3"]);
+
+        // And one longer than two bursts.
+        let mut text = "ab".repeat(MAX_BURST);
+        text.push('\n');
+        assert_eq!(
+            bursts(typed(&text)),
+            ["paste of 4096", "paste of 4096", "paste of 1"]
+        );
+    }
+
+    /// Only what was already waiting when the burst filled is the paste's:
+    /// a key pressed later is a key, as is one behind a full burst that
+    /// was no paste (a held key), or behind a paste that didn't fill one.
+    #[test]
+    fn a_key_that_does_not_continue_a_paste_stays_a_key() {
+        let text = "ab".repeat(MAX_BURST / 2);
+        let mut stream = futures::stream::iter(typed(&text).into_iter().skip(1).map(Ok))
+            .chain(futures::stream::pending());
+        let mut queued = std::collections::VecDeque::new();
+        let CrosstermEvent::Key(first) = typed("a").remove(0) else {
+            unreachable!()
+        };
+        let rest = read_burst(first, false, &mut stream, &mut queued);
+        assert_eq!(rest, None, "nothing was waiting behind the full burst");
+
+        let mut held = typed(&"j".repeat(MAX_BURST));
+        held.extend(typed("\n"));
+        let out = bursts(held);
+        assert_eq!(out.len(), MAX_BURST + 1);
+        assert_eq!(out.last().unwrap(), "key Enter");
+
+        assert_eq!(bursts(typed("ab")), ["paste of 2"]);
+
+        // What the paste goes on with is still judged as text: an arrow
+        // behind a full burst is an arrow.
+        let mut events = typed(&"ab".repeat(MAX_BURST / 2));
+        events.push(press(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(bursts(events), ["paste of 4096", "key Down"]);
     }
 
     /// What the App gets for each kind of terminal event.
@@ -791,14 +919,15 @@ mod tests {
         assert!(convert(CrosstermEvent::Key(release)).is_none());
     }
 
-    /// A burst stops at `MAX_BURST` keys; the rest stay for the next read.
+    /// A burst stops at `MAX_BURST` keys; the rest stay for the next read,
+    /// but for the one key taken to see that the paste goes on.
     #[test]
     fn a_long_burst_is_read_in_pieces() {
         let text: String = "ab".repeat(MAX_BURST / 2 + 5);
         let (labels, unread) = burst(typed(&text));
         assert_eq!(labels.len(), 1);
         assert!(labels[0].starts_with("paste"), "{labels:?}");
-        assert_eq!(unread, 10);
+        assert_eq!(unread, 9);
     }
 
     /// Ctrl- and Alt-clicks are kept free for a future selection gesture:
