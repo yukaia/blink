@@ -18,7 +18,8 @@ passphrase prompt. The same key in OpenSSH or PKCS#8 format loads fine,
 and `ssh-keygen -p -f <key>` converts it to OpenSSH. The unencrypted
 form of the same key loads. Upstream's bug, still there in russh 0.66.2
 (checked 2026-12-19: `decode_pkcs5` parses every decrypted key as RSA
-PKCS#1) and not yet reported. blink's load error now names the
+PKCS#1) and not yet reported. russh 0.67.1 is out since and not yet
+checked. blink's load error now names the
 workaround (`load_key`, pinned by `ECDSA_PEM_KEY_ENCRYPTED`); drop that,
 and the README's caveat under Connectivity, once a russh release loads
 the key. What's left is reporting it upstream.
@@ -45,7 +46,7 @@ for names that are rare on servers in use.
 Found in the third audit (2026-12-31). The INI parser reads a backslash
 as the start of an escape, so a hand-written `key_path =
 C:\Users\me\.ssh\id_ed25519` loads as `C:Usersme.sshid_ed25519`, and
-`username = CORP\alice` loses its backslash. Files blink writes are
+in `username = CORP\alice` the `\a` becomes a control character. Files blink writes are
 fine: it doubles them. The README now says to write `\\`. Reading
 backslashes literally instead would change what existing files mean (a
 doubled backslash would load as two), so it is a format change to decide
@@ -114,14 +115,17 @@ view. Tested on Linux with a scripted stream only.
 To check on Windows, in Windows Terminal and the old console host: paste
 two lines into the rename prompt (should stay open, holding both lines'
 text); paste on the main view (nothing should happen); hold an arrow key
-(still moves); type quickly in a text field and press Enter (submits).
+(still moves); type quickly in a text field and press Enter (submits);
+paste more than 4,096 characters ending in a newline into the rename
+prompt (should stay open: since 2026-12-31 a paste that fills one burst
+carries on into the next).
 The assumption to confirm is that a paste's key records are all queued
 by the time the first is read. Were they delivered in pieces, a newline
 in a later piece would still be Enter.
 
 ## Features with no tests
 
-From `cargo llvm-cov` on 2026-12-10: 95.3% of lines, 94.2% of functions.
+From `cargo llvm-cov` on 2027-01-01: 95.6% of lines, 94.3% of functions.
 Re-run it before picking one up; `cargo llvm-cov report --text` marks each
 line run zero times. Apart from test-only stubs, this is what no test
 runs:
@@ -131,7 +135,16 @@ runs:
 - The "no image preview: <why>" line, which depends on the terminal's
   environment variables (`TMUX` and the like): a test would have to set
   them for the whole process.
-- Two checkpoint-flush failures that go only to the debug log.
+- Five warnings for a checkpoint write that failed (two in `events.rs`,
+  three in `checkpoint_glue.rs`), which go only to the log.
+- `init_tracing`: the log file is never set up in a test, so nothing runs
+  a dependency's log line through the real writer. The redaction of the
+  FTP password is tested on the writer alone, and was checked once by
+  hand against suppaftp's own trace.
+- Giving the stop signals their default action back after the terminal
+  is restored (`stop_signals_end_the_process`) runs only in a child
+  process the test starts, which the signal kills before it can report
+  coverage.
 - **Things that need a real terminal.** `App::run`'s normal path (its
   cleanup after a terminal error is covered), `tui::run` and
   `run_with_session`, raw mode, the panic hook's UI-thread check,
